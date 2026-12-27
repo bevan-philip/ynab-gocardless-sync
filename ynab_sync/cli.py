@@ -1,5 +1,8 @@
 import logging
+from collections.abc import Callable, Collection, Iterator
 from datetime import date
+from http import HTTPStatus
+from typing import Any
 from uuid import UUID
 
 import click
@@ -14,7 +17,7 @@ from .sync import UNMAPPED, sync_transactions
 
 @click.group()
 @click.option("--verbose", "-v", count=True, help="Increase verbosity (can be used multiple times)")
-def cli(verbose):
+def cli(verbose: int) -> None:
     """YNAB Bank Sync Tool - Sync transactions from your bank to YNAB.
 
     Usage flow:
@@ -29,7 +32,7 @@ def cli(verbose):
 @cli.command()
 @click.option("--country", default="gb", help="Two-letter country code (e.g. gb, us)")
 @click.option("--name", help="Filter institutions by name (case-insensitive partial match)")
-def list_institutions(country, name):
+def list_institutions(country: str, name: str | None) -> None:
     """List available banking institutions."""
     with _gocardless_client(load_config()) as client:
         institutions = client.get_institutions(country)
@@ -52,7 +55,7 @@ def list_institutions(country, name):
 
 
 @cli.command()
-def configure():
+def configure() -> None:
     """Configure API keys and settings."""
     config = load_config()
     ynab, gocardless = config["ynab"], config["gocardless"]
@@ -82,22 +85,22 @@ def configure():
     click.echo("\nConfiguration saved successfully!")
 
 
-def _prompt_secret(label, current):
+def _prompt_secret(label: str, current: str | None) -> str:
     """Prompt without showing the current value or what is typed."""
     if current:
         label += " (press Enter to keep the current one)"
     return click.prompt(label, default=current or None, hide_input=True, show_default=False)
 
 
-def _parse_date(value):
+def _parse_date(value: str) -> str:
     try:
         return date.fromisoformat(value).isoformat()
     except ValueError:
-        raise click.BadParameter(f"{value!r} is not a date like 2023-01-01")
+        raise click.BadParameter(f"{value!r} is not a date like 2023-01-01") from None
 
 
 @cli.command()
-def add_connection():
+def add_connection() -> None:
     """Connect to GoCardless and authenticate with your bank."""
     config = load_config()
     with _gocardless_client(config) as client:
@@ -134,7 +137,7 @@ def add_connection():
     click.echo("After authentication, run 'ynab-sync map-accounts' to map your accounts.")
 
 
-def _gocardless_client(config):
+def _gocardless_client(config: dict[str, Any]) -> GoCardlessClient:
     secret_id = config["gocardless"].get("secret_id")
     secret_key = config["gocardless"].get("secret_key")
     if not secret_id or not secret_key:
@@ -142,7 +145,7 @@ def _gocardless_client(config):
     return GoCardlessClient(secret_id, secret_key)
 
 
-def _has_live_connection(client, config):
+def _has_live_connection(client: GoCardlessClient, config: dict[str, Any]) -> bool:
     requisition_id = config["gocardless"].get("requisition_id")
     if not requisition_id:
         return False
@@ -150,14 +153,14 @@ def _has_live_connection(client, config):
         if client.get_requisition(requisition_id).status == StatusEnum.LN:
             return True
     except ApiError as e:
-        if e.status != 404:
+        if e.status != HTTPStatus.NOT_FOUND:
             raise  # A passing failure says nothing about the connection
     click.echo("Your existing bank connection has expired or was never completed. Creating a new one.")
     return False
 
 
 @cli.command()
-def map_accounts():
+def map_accounts() -> None:
     """Configure mappings between bank accounts and YNAB accounts."""
     config = load_config()
     requisition_id = config["gocardless"].get("requisition_id")
@@ -191,7 +194,7 @@ def map_accounts():
     click.echo("You can now run 'ynab-sync sync' to sync transactions.")
 
 
-def _describe_account(client, account_id):
+def _describe_account(client: GoCardlessClient, account_id: str) -> Iterator[tuple[str, str]]:
     """What helps the user to recognise an account, as (label, value) pairs."""
     account = client.get_account(account_id)
     # Banks allow only a few of these requests a day, and mapping works without
@@ -208,27 +211,27 @@ def _describe_account(client, account_id):
         yield "Balance", f"{latest.amount} {latest.currency}"
 
 
-def _optional(request, account_id):
+def _optional[T](request: Callable[[str], T], account_id: str) -> T | None:
     try:
         return request(account_id)
     except ApiError:
         return None
 
 
-def _parse_mapping(value, taken):
+def _parse_mapping(value: str, taken: Collection[str]) -> str:
     if value.lower() == UNMAPPED:
         return UNMAPPED
     try:
         value = str(UUID(value))
     except ValueError:
-        raise click.BadParameter("A YNAB Account ID looks like 01234567-89ab-cdef-0123-456789abcdef")
+        raise click.BadParameter("A YNAB Account ID looks like 01234567-89ab-cdef-0123-456789abcdef") from None
     if value in taken:
         raise click.BadParameter("Another bank account is already mapped to that YNAB account")
     return value
 
 
 @cli.command()
-def sync():
+def sync() -> None:
     """Sync transactions from your bank to YNAB."""
     config = load_config()
     if not config["ynab"].get("api_key") or not config["ynab"].get("budget_id"):

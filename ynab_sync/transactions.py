@@ -71,7 +71,7 @@ def _milliunits(txn: TransactionSchema) -> int:
     return int(Decimal(txn.transaction_amount.amount) * 1000)
 
 
-def _payee(txn: TransactionSchema, outgoing: bool) -> str:
+def _payee(txn: TransactionSchema, *, outgoing: bool) -> str:
     # The other party. The remaining name, if there is one, is the account holder.
     payee = (
         (txn.creditor_name if outgoing else txn.debtor_name)

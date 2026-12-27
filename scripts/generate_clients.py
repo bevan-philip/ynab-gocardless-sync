@@ -53,7 +53,7 @@ APIS = [
 ]
 
 
-def referenced_schemas(node) -> set[str]:
+def referenced_schemas(node: object) -> set[str]:
     """Names of the component schemas referenced directly by a schema node."""
     if isinstance(node, list):
         return set().union(*map(referenced_schemas, node))

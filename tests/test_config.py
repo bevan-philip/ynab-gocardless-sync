@@ -24,7 +24,7 @@ def test_failed_save_keeps_the_old_config(config_file, monkeypatch):
         raise OSError("disk full")
 
     monkeypatch.setattr(yaml, "safe_dump", fail)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="disk full"):
         save_config({})
 
     assert load_config()["ynab"] == {"api_key": "secret"}

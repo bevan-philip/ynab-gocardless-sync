@@ -1,7 +1,5 @@
 """Failures that are reported to the user rather than raised as tracebacks."""
 
-from typing import Any
-
 import click
 
 
@@ -16,7 +14,7 @@ class ApiError(SyncError):
     Headers, URLs and full bodies hold account ids and bank data.
     """
 
-    def __init__(self, service: str, status: int, body: Any = None):
+    def __init__(self, service: str, status: int, body: object = None) -> None:
         # YNAB nests its errors under "error"; GoCardless does not
         body = body if isinstance(body, dict) else {}
         error = body["error"] if isinstance(body.get("error"), dict) else body

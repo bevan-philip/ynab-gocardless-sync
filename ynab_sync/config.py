@@ -52,7 +52,7 @@ def save_config(config: dict[str, Any]) -> None:
             yaml.safe_dump(config, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temporary, target)
+        Path(temporary).replace(target)
     except BaseException:
-        os.unlink(temporary)
+        Path(temporary).unlink()
         raise

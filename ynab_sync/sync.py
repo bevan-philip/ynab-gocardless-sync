@@ -3,6 +3,7 @@
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from http import HTTPStatus
 from typing import Any
 from uuid import UUID
 
@@ -74,7 +75,7 @@ def _access_expired(error: SyncError) -> bool:
     return (
         isinstance(error, ApiError)
         and error.service == "GoCardless"
-        and error.status == 401
+        and error.status == HTTPStatus.UNAUTHORIZED
         and error.type != "AccountInactiveError"
     )
 
@@ -90,7 +91,7 @@ def _fetch_from(config: dict[str, Any], ynab_account_id: str) -> date:
     return max(start, date.fromisoformat(last) - LOOKBACK)
 
 
-def _sync_account(
+def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in the loop above
     gocardless: GoCardlessClient,
     ynab: YNABClient,
     plan_id: str,
@@ -102,7 +103,9 @@ def _sync_account(
     try:
         account_id = UUID(ynab_account_id)
     except ValueError:
-        raise SyncError(f"{ynab_account_id!r} is not a YNAB account ID. Run 'ynab-sync map-accounts' to fix this.")
+        raise SyncError(
+            f"{ynab_account_id!r} is not a YNAB account ID. Run 'ynab-sync map-accounts' to fix this."
+        ) from None
     bank_transactions = gocardless.get_booked_transactions(bank_account_id, date_from=since)
     transactions = prepare_ynab_transactions(bank_transactions, account_id, currency)
     if not transactions:

@@ -33,7 +33,7 @@ BASE_URL = "https://bankaccountdata.gocardless.com"
 class GoCardlessClient:
     """Fetches an access token on first use, so callers need not think about it."""
 
-    def __init__(self, secret_id: str, secret_key: str):
+    def __init__(self, secret_id: str, secret_key: str) -> None:
         self._credentials = JWTObtainPairRequest(secret_id=secret_id, secret_key=secret_key)
         self._client: AuthenticatedClient | None = None
 

@@ -19,7 +19,7 @@ class ImportResult:
 
 
 class YNABClient:
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str) -> None:
         self._client = AuthenticatedClient(base_url=BASE_URL, token=api_key, timeout=TIMEOUT)
 
     def __enter__(self) -> Self:
