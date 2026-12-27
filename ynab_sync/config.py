@@ -2,7 +2,7 @@
 
 import os
 import tempfile
-from datetime import UTC, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +33,12 @@ def load_config() -> dict[str, Any]:
     config = config or {}
     for section in ("ynab", "gocardless"):
         config[section] = config.get(section) or {}
-    config.setdefault("last_sync", (datetime.now(UTC) - timedelta(days=7)).date().isoformat())
+    # last_sync was a single date for all accounts. Where it had got to is where
+    # syncing now starts.
+    if "last_sync" in config:
+        config.setdefault("sync_start_date", str(config.pop("last_sync"))[:10])
+    config.setdefault("sync_start_date", (date.today() - timedelta(days=7)).isoformat())
+    config["account_last_sync"] = config.get("account_last_sync") or {}
     return config
 
 
@@ -51,10 +56,3 @@ def save_config(config: dict[str, Any]) -> None:
     except BaseException:
         os.unlink(temporary)
         raise
-
-
-def update_last_sync() -> None:
-    """Update the last sync time in the configuration."""
-    config = load_config()
-    config["last_sync"] = datetime.now(UTC).date().isoformat()
-    save_config(config)

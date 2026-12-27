@@ -1,8 +1,12 @@
-from datetime import date
+from datetime import date, timedelta
 
-from tests.conftest import BANK_A, BANK_B, YNAB_A, YNAB_B, booked
+from tests.conftest import BANK_A, BANK_B, YNAB_A, YNAB_B, booked, gocardless_error
 
 TODAY = date.today().isoformat()
+
+
+def days_ago(days):
+    return (date.today() - timedelta(days=days)).isoformat()
 
 
 def test_sync_posts_transactions(run, write_config, gocardless, ynab):
@@ -12,7 +16,7 @@ def test_sync_posts_transactions(run, write_config, gocardless, ynab):
     result = run("sync")
 
     assert result.exit_code == 0, result.output
-    assert "Successfully added 2 transactions" in result.output
+    assert "Added 2 transactions" in result.output
     assert ynab.amounts() == {-5000: 1, 7500: 1}
 
 
@@ -34,18 +38,73 @@ def test_syncing_again_adds_nothing(run, write_config, gocardless, ynab):
     run("sync")
     result = run("sync")
 
-    assert "added 0 transactions" in result.output
+    assert "Added 0 transactions to YNAB (2 were already there)" in result.output
     assert ynab.amounts() == {-5000: 2}
 
 
-def test_retry_after_partial_failure_does_not_duplicate(run, write_config, gocardless, ynab):
+def test_retry_after_partial_failure_does_not_duplicate(run, write_config, read_config, gocardless, ynab):
     write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_B})
     gocardless.accounts = {BANK_A: [booked(TODAY, "-1.00")], BANK_B: [booked(TODAY, "-2.00")]}
-    ynab.errors[YNAB_B] = 429
+    ynab.errors[YNAB_A] = 429
     assert run("sync").exit_code == 1
+    assert list(read_config()["account_last_sync"]) == [YNAB_B]
 
     ynab.errors.clear()
     assert run("sync").exit_code == 0
 
     assert ynab.amounts(YNAB_A) == {-1000: 1}
     assert ynab.amounts(YNAB_B) == {-2000: 1}
+
+
+def test_transactions_the_bank_adds_late_are_imported(run, write_config, gocardless, ynab):
+    write_config(sync_start_date=days_ago(60), account_last_sync={YNAB_A: days_ago(1)})
+    gocardless.accounts[BANK_A] = [booked(days_ago(10), "-5.00"), booked(days_ago(30), "-9.00")]
+
+    run("sync")
+
+    assert ynab.amounts() == {-5000: 1}
+
+
+def test_never_fetches_from_before_the_start_date(run, write_config, gocardless):
+    write_config(sync_start_date=days_ago(3), account_last_sync={YNAB_A: days_ago(1)})
+    gocardless.accounts[BANK_A] = []
+
+    run("sync")
+
+    assert gocardless.requests[-1][2] == {"date_from": days_ago(3)}
+
+
+def test_expired_access_stops_the_sync_and_explains(run, write_config, read_config, gocardless):
+    write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_B})
+    gocardless.errors["accounts/"] = gocardless_error(
+        401, "Couldn't update account transactions", "Access has expired", type="AccessExpiredError"
+    )
+
+    result = run("sync")
+
+    assert result.exit_code == 1
+    assert "Access has expired" in result.output and "add-connection" in result.output
+    assert len([path for _, path, _ in gocardless.requests if path.startswith("accounts/")]) == 1
+    assert not read_config().get("account_last_sync")
+
+
+def test_closed_account_does_not_stop_the_others(run, write_config, gocardless, ynab):
+    write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_B})
+    gocardless.accounts[BANK_B] = [booked(TODAY, "-2.00")]
+    gocardless.errors[f"accounts/{BANK_A}"] = gocardless_error(
+        401, "Couldn't update account transactions", "Account no longer exists.", type="AccountInactiveError"
+    )
+
+    result = run("sync")
+
+    assert result.exit_code == 1 and "Account no longer exists." in result.output
+    assert ynab.amounts(YNAB_B) == {-2000: 1}
+
+
+def test_refuses_two_bank_accounts_in_one_ynab_account(run, write_config, gocardless):
+    write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_A})
+
+    result = run("sync")
+
+    assert result.exit_code == 1 and "More than one bank account" in result.output
+    assert gocardless.requests == []

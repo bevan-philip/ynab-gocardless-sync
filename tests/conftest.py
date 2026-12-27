@@ -208,7 +208,7 @@ def write_config(config_file):
     def write(**overrides):
         gocardless_overrides = overrides.pop("gocardless", {})
         content = {
-            "last_sync": "2026-01-01",
+            "sync_start_date": "2026-01-01",
             "ynab": {"api_key": "ynab-key", "budget_id": "plan-1"},
             "gocardless": {
                 "secret_id": "id", "secret_key": "key", "requisition_id": REQUISITION, **gocardless_overrides,

@@ -40,7 +40,7 @@ def test_missing_parts_are_filled_in(config_file, content):
     config = load_config()
 
     assert config["ynab"] == {} and config["gocardless"] == {}
-    assert config["last_sync"]
+    assert config["sync_start_date"]
 
 
 def test_invalid_config_is_reported_without_quoting_it(config_file):
@@ -51,3 +51,13 @@ def test_invalid_config_is_reported_without_quoting_it(config_file):
         load_config()
 
     assert "secret" not in error.value.message
+
+
+def test_last_sync_from_older_versions_becomes_the_start_date(config_file):
+    config_file.parent.mkdir()
+    config_file.write_text("last_sync: 2025-03-09\n")  # YAML reads this as a date
+
+    config = load_config()
+
+    assert config["sync_start_date"] == "2025-03-09"
+    assert "last_sync" not in config

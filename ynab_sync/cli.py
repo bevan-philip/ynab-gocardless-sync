@@ -1,7 +1,6 @@
 import click
 import logging
 from typing import Optional, Dict, Any
-from datetime import datetime, timedelta, UTC
 
 from .logging_config import configure_logging
 from .config import load_config, save_config
@@ -102,16 +101,18 @@ def configure():
     
     # Last Sync Configuration
     click.echo("\n=== Sync Configuration ===")
-    last_sync_str = click.prompt(
-        "Last Sync Date (YYYY-MM-DD format, e.g. 2023-01-01)",
-        default=config.get("last_sync", (datetime.now(UTC) - timedelta(days=7)).date().isoformat())
+    start_date = click.prompt(
+        "Import transactions from (YYYY-MM-DD format, e.g. 2023-01-01)",
+        default=config["sync_start_date"]
     )
 
     config["ynab"]["api_key"] = ynab_api_key
     config["ynab"]["budget_id"] = ynab_budget_id
     config["gocardless"]["secret_id"] = gocardless_secret_id
     config["gocardless"]["secret_key"] = gocardless_secret_key
-    config["last_sync"] = last_sync_str
+    if start_date != config["sync_start_date"]:
+        config["sync_start_date"] = start_date
+        config["account_last_sync"] = {}  # Start again from the new date
    
     # Save config
     save_config(config)
@@ -317,14 +318,10 @@ def sync():
         click.echo("No account mappings found. Please run 'ynab-sync map-accounts' first.")
         return
     
-    try:
-        result = sync_transactions()
-        click.echo(f"Successfully added {result['added']} transactions to YNAB.")
-    except SyncError:
-        raise
-    except Exception as e:
-        click.echo(f"Error during sync: {str(e)}", err=True)
-        raise click.Abort()
+    result = sync_transactions(config)
+    click.echo(f"Added {result.added} transactions to YNAB ({result.duplicates} were already there).")
+    if result.failures:
+        raise SyncError("Some accounts were not synced:\n" + "\n".join(result.failures))
 
 if __name__ == "__main__":
     cli() 
