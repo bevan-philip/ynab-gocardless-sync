@@ -2,6 +2,9 @@
 
 A command-line tool to sync bank transactions from Chase (via GoCardless) to YNAB (You Need a Budget).
 
+> [!IMPORTANT]
+> GoCardless no longer accepts new signups for its Bank Account Data API. You can only use this tool if you already have an account with API access.
+
 ## Installation
 
 1. Clone this repository
@@ -11,45 +14,54 @@ A command-line tool to sync bank transactions from Chase (via GoCardless) to YNA
 uv sync
 ```
 
-## To run,
+Run commands with `uv run`, as below, or activate the virtual environment and leave it out. To see them all:
+
 ```bash
-uv run -m ynab_sync --help
+uv run ynab-sync --help
 ```
 
 ## Configuration
 
-Run the following command to set up your credentials and configuration:
-
-```bash
-ynab-sync configure
-```
-
 You'll need:
 - YNAB API Key (from YNAB settings)
+- YNAB Budget ID (the first ID in the URL when viewing your budget in the browser)
 - GoCardless Secret ID
 - GoCardless Secret Key
 
-```bash
-ynab-sync add-connection
-```
-Will perform the actual connection with GoCardless.
+Set up your credentials, and the date to import transactions from:
 
 ```bash
-ynab-sync map-accounts
+uv run ynab-sync configure
 ```
 
-Map your bank accounts with the relevant YNAB account ID (the account ID can be found by looking at the URL when viewing an account in the browser).
+Connect to your bank through GoCardless:
+
+```bash
+uv run ynab-sync add-connection
+```
+
+Once you have completed the linking process, map your bank accounts to YNAB accounts:
+
+```bash
+uv run ynab-sync map-accounts
+```
+
+It asks for the YNAB account ID, which is the last ID in the URL when viewing an account in the browser. Each bank account needs its own YNAB account. Enter `unmapped` for accounts you don't want to sync.
 
 ## Usage
 
 To sync transactions:
 
 ```bash
-ynab-sync sync
+uv run ynab-sync sync
 ```
 
+It is safe to run this as often as you like: transactions that are already in YNAB are skipped. Each sync also looks back 14 days, for transactions that the bank added late.
+
+It exits with an error if any account could not be synced, so it can be used from a scheduler such as cron.
+
 ## Security note
-Your API keys are stored on disk at  ~/.ynab_sync/config.yaml.
+Your API keys are stored unencrypted on disk at `~/.ynab_sync/config.yaml`, readable only by your user.
 
 ## FAQ
 ### Can I sync multiple banks?
@@ -65,9 +77,24 @@ No, you'll have to manually link those transactions in YNAB. This sadly also mea
 (It might be better to only link your current accounts.)
 
 ### How often can I do this?
-[The GoCardless API documentation](https://bankaccountdata.zendesk.com/hc/en-gb/articles/11528933493916-Bank-Account-Data-API-Usage-how-is-your-usage-number-calculated).
-
+Banks limit how often GoCardless can fetch each account, [to as few as four times a day](https://docs.gocardless.com/docs/bank-account-data). If you reach the limit, the error says how long to wait. See also [how your usage is calculated](https://bankaccountdata.zendesk.com/hc/en-gb/articles/11528933493916-Bank-Account-Data-API-Usage-how-is-your-usage-number-calculated).
 
 ### Renewing API access
-Unclear as I haven't gone through this, but you should be able to run `add-connection` again, and you'll be able to create a new requisition (connection).
+Access to your bank expires, after 90 days by default, and `sync` will tell you when it has. Run `add-connection` again, and then `map-accounts`.
 
+### Upgrading from a version that duplicated transactions
+Syncing continues from where the old version left off. Duplicates that are already in YNAB have to be deleted by hand.
+
+## Development
+
+Run the tests:
+
+```bash
+uv run pytest
+```
+
+The API clients in `ynab_sync/ynab_api` and `ynab_sync/gocardless_api` are generated from the schemas in `schema/`. To update them, replace a schema with the current one from [YNAB](https://api.ynab.com) or [GoCardless](https://bankaccountdata.gocardless.com/api/v2/swagger.json), and run:
+
+```bash
+uv run scripts/generate_clients.py
+```
