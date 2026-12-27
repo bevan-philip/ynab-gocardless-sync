@@ -1,15 +1,15 @@
-import click
 import logging
 from datetime import date
 from uuid import UUID
-from typing import Optional, Dict, Any
 
-from .logging_config import configure_logging
+import click
+
 from .config import load_config, save_config
-from .sync import UNMAPPED, sync_transactions
 from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
 from .gocardless_api.models import DetailSchema, StatusEnum
+from .logging_config import configure_logging
+from .sync import UNMAPPED, sync_transactions
 
 @click.group()
 @click.option('--verbose', '-v', count=True, help='Increase verbosity (can be used multiple times)')
@@ -22,57 +22,31 @@ def cli(verbose):
     3. ynab-sync map-accounts - Map bank accounts to YNAB accounts
     4. ynab-sync sync - Sync transactions from your bank to YNAB
     """
-    # Configure logging based on verbosity
-    if verbose == 0:
-        configure_logging(logging.WARNING)
-    elif verbose == 1:
-        configure_logging(logging.INFO)
-    else:
-        configure_logging(logging.DEBUG)
-    pass
+    configure_logging({0: logging.WARNING, 1: logging.INFO}.get(verbose, logging.DEBUG))
 
 @cli.command()
 @click.option('--country', default='gb', help='Two-letter country code (e.g. gb, us)')
 @click.option('--name', help='Filter institutions by name (case-insensitive partial match)')
 def list_institutions(country, name):
     """List available banking institutions."""
-    config = load_config()
-    if not config.get("gocardless", {}).get("secret_id"):
-        click.echo("Please configure GoCardless credentials first using 'ynab-sync configure'")
+    with _gocardless_client(load_config()) as client:
+        institutions = client.get_institutions(country)
+    if name:
+        institutions = [inst for inst in institutions if name.lower() in inst.name.lower()]
+
+    scope = country.upper() + (f" matching '{name}'" if name else "")
+    if not institutions:
+        click.echo(f"\nNo institutions found for {scope}")
         return
 
-    client = GoCardlessClient(
-        secret_id=config["gocardless"]["secret_id"],
-        secret_key=config["gocardless"]["secret_key"]
-    )
-    
-    try:
-        institutions = client.get_institutions(country)
-        if name:
-            institutions = [
-                inst for inst in institutions 
-                if name.lower() in inst.name.lower()
-            ]
-            
-        if not institutions:
-            click.echo(f"\nNo institutions found for {country.upper()}" + 
-                      (f" matching '{name}'" if name else ""))
-            return
-
-        click.echo(f"\nAvailable institutions for {country.upper()}" + 
-                  (f" matching '{name}'" if name else "") + ":")
+    click.echo(f"\nAvailable institutions for {scope}:")
+    click.echo("-" * 80)
+    for inst in institutions:
+        click.echo(f"ID: {inst.id}")
+        click.echo(f"Name: {inst.name}")
+        click.echo(f"BIC: {inst.bic or 'Unknown'}")
+        click.echo(f"Transaction History: {inst.transaction_total_days or 'Unknown'} days")
         click.echo("-" * 80)
-        for inst in institutions:
-            click.echo(f"ID: {inst.id}")
-            click.echo(f"Name: {inst.name}")
-            click.echo(f"BIC: {inst.bic or 'Unknown'}")
-            click.echo(f"Transaction History: {inst.transaction_total_days} days")
-            click.echo("-" * 80)
-    except SyncError:
-        raise
-    except Exception as e:
-        click.echo(f"Error fetching institutions: {str(e)}", err=True)
-        raise click.Abort()
 
 @cli.command()
 def configure():
@@ -244,24 +218,19 @@ def _parse_mapping(value, taken):
 def sync():
     """Sync transactions from your bank to YNAB."""
     config = load_config()
-    
-    # Check if we have the necessary configuration
-    if not config.get("ynab", {}).get("api_key"):
-        click.echo("YNAB API key not found. Please run 'ynab-sync configure' first.")
-        return
-        
-    if not config.get("gocardless", {}).get("requisition_id"):
-        click.echo("No bank connection found. Please run 'ynab-sync add-connection' first.")
-        return
-        
+    if not config["ynab"].get("api_key") or not config["ynab"].get("budget_id"):
+        raise SyncError("YNAB API key or budget ID not found. Please run 'ynab-sync configure' first.")
+    if not config["gocardless"].get("secret_id") or not config["gocardless"].get("secret_key"):
+        raise SyncError("GoCardless credentials not found. Please run 'ynab-sync configure' first.")
+    if not config["gocardless"].get("requisition_id"):
+        raise SyncError("No bank connection found. Please run 'ynab-sync add-connection' first.")
     if not config.get("account_mappings"):
-        click.echo("No account mappings found. Please run 'ynab-sync map-accounts' first.")
-        return
-    
+        raise SyncError("No account mappings found. Please run 'ynab-sync map-accounts' first.")
+
     result = sync_transactions(config)
     click.echo(f"Added {result.added} transactions to YNAB ({result.duplicates} were already there).")
     if result.failures:
         raise SyncError("Some accounts were not synced:\n" + "\n".join(result.failures))
 
 if __name__ == "__main__":
-    cli() 
+    cli()

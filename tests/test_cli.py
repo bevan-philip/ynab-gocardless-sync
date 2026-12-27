@@ -184,3 +184,28 @@ def test_map_accounts_works_when_the_bank_limits_details(run, write_config, goca
     result = run("map-accounts", input="\n")
 
     assert result.exit_code == 0 and "Name: Sam" in result.output
+
+
+@pytest.mark.parametrize("missing", [
+    {"ynab": {}},
+    {"gocardless": {"secret_id": None}},
+    {"gocardless": {"requisition_id": None}},
+    {"account_mappings": None},
+])
+def test_sync_fails_when_setup_is_incomplete(run, write_config, missing):
+    write_config(**missing)
+
+    result = run("sync")
+
+    assert result.exit_code == 1
+    assert "Please run 'ynab-sync" in result.output
+
+
+def test_verbose_shows_requests_but_not_credentials(run, write_config, gocardless):
+    write_config()
+
+    assert "institutions/" not in run("list-institutions").output
+    output = run("-vv", "list-institutions").output
+
+    assert "institutions/" in output
+    assert "gc-token" not in output
