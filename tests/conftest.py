@@ -131,7 +131,8 @@ class FakeGoCardless:
                 since = request.url.params["date_from"]
                 rows = [t for t in self.accounts[id] if t.get("bookingDate", "9999") >= since]
                 return reply(200, "AccountTransactions", {"transactions": {"booked": rows, "pending": []}})
-        return reply(404, "ErrorResponse", gocardless_error(404, "Not found.", "Not found.")[1])
+            case _:
+                return reply(404, "ErrorResponse", gocardless_error(404, "Not found.", "Not found.")[1])
 
 
 class FakeYNAB:

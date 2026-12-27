@@ -60,7 +60,12 @@ class GoCardlessClient:
 
     def get_requisition(self, requisition_id: str) -> Requisition:
         """Get the state of a bank link and the accounts it covers."""
-        return call("GoCardless", requisition_by_id.sync_detailed, requisition_id, client=self._authenticated())
+        return call(
+            "GoCardless",
+            requisition_by_id.sync_detailed,
+            requisition_id,  # ty: ignore[invalid-argument-type] -- it only goes into the URL; GoCardless rejects bad ones
+            client=self._authenticated(),
+        )
 
     def get_account(self, account_id: str) -> Account:
         """Get an account's GoCardless record, such as its IBAN and status."""

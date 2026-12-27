@@ -201,8 +201,8 @@ def _describe_account(client: GoCardlessClient, account_id: str) -> Iterator[tup
     details = _optional(client.get_account_details, account_id) or DetailSchema()
     balances = _optional(client.get_account_balances, account_id) or []
 
-    names = details.display_name, details.name, account.name, details.owner_name, account.owner_name
-    yield "Name", next(filter(None, names), "Unknown Account")
+    name = details.display_name or details.name or account.name or details.owner_name or account.owner_name
+    yield "Name", name or "Unknown Account"
     yield "Account Number", account.iban or details.scan or account.bban or "Unknown"
     yield "Currency", details.currency or "Unknown"
     yield "Status", account.status or "Unknown"

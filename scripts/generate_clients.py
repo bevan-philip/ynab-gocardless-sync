@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 REF_PREFIX = "#/components/schemas/"
@@ -55,18 +56,20 @@ APIS = [
 
 def referenced_schemas(node: object) -> set[str]:
     """Names of the component schemas referenced directly by a schema node."""
+    found: set[str] = set()
     if isinstance(node, list):
-        return set().union(*map(referenced_schemas, node))
-    if not isinstance(node, dict):
-        return set()
-    found = set().union(*map(referenced_schemas, node.values()))
-    ref = node.get("$ref")
-    if isinstance(ref, str) and ref.startswith(REF_PREFIX):
-        found.add(ref.removeprefix(REF_PREFIX))
+        for item in node:
+            found |= referenced_schemas(item)
+    elif isinstance(node, dict):
+        for value in node.values():
+            found |= referenced_schemas(value)
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith(REF_PREFIX):
+            found.add(ref.removeprefix(REF_PREFIX))
     return found
 
 
-def prune_operation(operation: dict) -> dict:
+def prune_operation(operation: dict[str, Any]) -> dict[str, Any]:
     """Keep JSON bodies and successful responses.
 
     The generated code picks the last body type it is offered, not the first.
@@ -81,7 +84,7 @@ def prune_operation(operation: dict) -> dict:
     return operation
 
 
-def prune(spec: dict, operations: frozenset[str]) -> dict:
+def prune(spec: dict[str, Any], operations: frozenset[str]) -> dict[str, Any]:
     """Drop every other operation, and the schemas only they used."""
     paths = {}
     for path, methods in spec["paths"].items():

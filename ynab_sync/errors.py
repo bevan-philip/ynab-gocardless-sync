@@ -22,4 +22,4 @@ class ApiError(SyncError):
         super().__init__(f"{service} returned {status}" + (f": {detail}" if detail else ""))
         self.service = service
         self.status = status
-        self.type = error.get("type")
+        self.type: str | None = error.get("type")
