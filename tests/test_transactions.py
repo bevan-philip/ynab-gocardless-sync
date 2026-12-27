@@ -57,3 +57,15 @@ def test_future_transactions_are_left_for_a_later_sync():
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
 
     assert convert(booked(tomorrow, "-1.00")) == []
+
+
+def test_import_ids_tell_identical_transactions_apart():
+    transactions = convert(
+        booked("2026-01-02", "-2.50"), booked("2026-01-02", "-2.50"), booked("2026-01-03", "-2.50")
+    )
+
+    assert [t.import_id for t in transactions] == [
+        "YNAB:-2500:2026-01-02:1",
+        "YNAB:-2500:2026-01-02:2",
+        "YNAB:-2500:2026-01-03:1",
+    ]

@@ -1,6 +1,7 @@
 """Conversion of bank transactions into YNAB transactions."""
 
 import logging
+from collections import Counter
 from datetime import date
 from decimal import Decimal
 from uuid import UUID
@@ -14,8 +15,20 @@ MAX_PAYEE_LENGTH = 200  # From YNAB's schema; the generated client does not enfo
 
 
 def prepare_ynab_transactions(booked: list[TransactionSchema], account_id: UUID) -> list[NewTransaction]:
-    """Convert an account's booked transactions to YNAB format."""
+    """Convert an account's booked transactions to YNAB format.
+
+    Each gets an import_id of the form YNAB:[milliunits]:[date]:[occurrence].
+    YNAB ignores an import_id the account already has, which makes it safe to
+    send a transaction again. This is the format YNAB's own file and direct
+    imports use, so those do not duplicate ours either. Transaction ids
+    would be more specific, but some banks change or repeat theirs, and
+    GoCardless's own can change when the user reconnects.
+
+    The occurrence is only stable if each day's transactions are always
+    converted together, so never split an account's day over several calls.
+    """
     today = date.today()
+    occurrences = Counter()
     result = []
     for txn in booked:
         booked_on = _date(txn)
@@ -25,12 +38,14 @@ def prepare_ynab_transactions(booked: list[TransactionSchema], account_id: UUID)
         if booked_on > today:
             continue  # YNAB rejects the whole batch. A later sync will pick it up.
         amount = _milliunits(txn)
+        occurrences[booked_on, amount] += 1
         result.append(
             NewTransaction(
                 account_id=account_id,
                 date=booked_on,
                 amount=amount,
                 payee_name=_payee(txn, outgoing=amount < 0),
+                import_id=f"YNAB:{amount}:{booked_on}:{occurrences[booked_on, amount]}",
                 cleared=TransactionClearedStatus.CLEARED,
             )
         )
