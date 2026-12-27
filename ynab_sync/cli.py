@@ -11,11 +11,12 @@ from .gocardless_api.models import DetailSchema, StatusEnum
 from .logging_config import configure_logging
 from .sync import UNMAPPED, sync_transactions
 
+
 @click.group()
-@click.option('--verbose', '-v', count=True, help='Increase verbosity (can be used multiple times)')
+@click.option("--verbose", "-v", count=True, help="Increase verbosity (can be used multiple times)")
 def cli(verbose):
     """YNAB Bank Sync Tool - Sync transactions from your bank to YNAB.
-    
+
     Usage flow:
     1. ynab-sync configure - Set up API keys
     2. ynab-sync add-connection - Connect to GoCardless and your bank
@@ -24,9 +25,10 @@ def cli(verbose):
     """
     configure_logging({0: logging.WARNING, 1: logging.INFO}.get(verbose, logging.DEBUG))
 
+
 @cli.command()
-@click.option('--country', default='gb', help='Two-letter country code (e.g. gb, us)')
-@click.option('--name', help='Filter institutions by name (case-insensitive partial match)')
+@click.option("--country", default="gb", help="Two-letter country code (e.g. gb, us)")
+@click.option("--name", help="Filter institutions by name (case-insensitive partial match)")
 def list_institutions(country, name):
     """List available banking institutions."""
     with _gocardless_client(load_config()) as client:
@@ -47,6 +49,7 @@ def list_institutions(country, name):
         click.echo(f"BIC: {inst.bic or 'Unknown'}")
         click.echo(f"Transaction History: {inst.transaction_total_days or 'Unknown'} days")
         click.echo("-" * 80)
+
 
 @cli.command()
 def configure():
@@ -78,17 +81,20 @@ def configure():
     save_config(config)
     click.echo("\nConfiguration saved successfully!")
 
+
 def _prompt_secret(label, current):
     """Prompt without showing the current value or what is typed."""
     if current:
         label += " (press Enter to keep the current one)"
     return click.prompt(label, default=current or None, hide_input=True, show_default=False)
 
+
 def _parse_date(value):
     try:
         return date.fromisoformat(value).isoformat()
     except ValueError:
         raise click.BadParameter(f"{value!r} is not a date like 2023-01-01")
+
 
 @cli.command()
 def add_connection():
@@ -127,12 +133,14 @@ def add_connection():
     click.echo(f"\nPlease complete authentication by visiting: {requisition.link}")
     click.echo("After authentication, run 'ynab-sync map-accounts' to map your accounts.")
 
+
 def _gocardless_client(config):
     secret_id = config["gocardless"].get("secret_id")
     secret_key = config["gocardless"].get("secret_key")
     if not secret_id or not secret_key:
         raise SyncError("GoCardless credentials not found. Please run 'ynab-sync configure' first.")
     return GoCardlessClient(secret_id, secret_key)
+
 
 def _has_live_connection(client, config):
     requisition_id = config["gocardless"].get("requisition_id")
@@ -146,6 +154,7 @@ def _has_live_connection(client, config):
             raise  # A passing failure says nothing about the connection
     click.echo("Your existing bank connection has expired or was never completed. Creating a new one.")
     return False
+
 
 @cli.command()
 def map_accounts():
@@ -181,6 +190,7 @@ def map_accounts():
     click.echo("\nAccount mappings saved successfully!")
     click.echo("You can now run 'ynab-sync sync' to sync transactions.")
 
+
 def _describe_account(client, account_id):
     """What helps the user to recognise an account, as (label, value) pairs."""
     account = client.get_account(account_id)
@@ -197,11 +207,13 @@ def _describe_account(client, account_id):
         latest = max(balances, key=lambda b: b.reference_date or "").balance_amount
         yield "Balance", f"{latest.amount} {latest.currency}"
 
+
 def _optional(request, account_id):
     try:
         return request(account_id)
     except ApiError:
         return None
+
 
 def _parse_mapping(value, taken):
     if value.lower() == UNMAPPED:
@@ -213,6 +225,7 @@ def _parse_mapping(value, taken):
     if value in taken:
         raise click.BadParameter("Another bank account is already mapped to that YNAB account")
     return value
+
 
 @cli.command()
 def sync():
@@ -231,6 +244,7 @@ def sync():
     click.echo(f"Added {result.added} transactions to YNAB ({result.duplicates} were already there).")
     if result.failures:
         raise SyncError("Some accounts were not synced:\n" + "\n".join(result.failures))
+
 
 if __name__ == "__main__":
     cli()

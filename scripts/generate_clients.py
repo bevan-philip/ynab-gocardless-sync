@@ -37,16 +37,18 @@ APIS = [
     Api(
         schema="gocardless-openapi.json",
         package="gocardless_api",
-        operations=frozenset({
-            "Obtain new access/refresh token pair",
-            "retrieve all supported Institutions in a given country",
-            "Create requisition",
-            "requisition by id",
-            "retrieve account metadata",
-            "retrieve account details",
-            "retrieve account balances",
-            "retrieve account transactions",
-        }),
+        operations=frozenset(
+            {
+                "Obtain new access/refresh token pair",
+                "retrieve all supported Institutions in a given country",
+                "Create requisition",
+                "requisition by id",
+                "retrieve account metadata",
+                "retrieve account details",
+                "retrieve account balances",
+                "retrieve account transactions",
+            }
+        ),
     ),
 ]
 
@@ -112,10 +114,14 @@ def generate(api: Api, output: Path) -> None:
         client = Path(tmp) / api.package
         subprocess.run(
             [
-                "openapi-python-client", "generate",
-                "--path", str(pruned),
-                "--output-path", str(client),
-                "--meta", "none",
+                "openapi-python-client",
+                "generate",
+                "--path",
+                str(pruned),
+                "--output-path",
+                str(client),
+                "--meta",
+                "none",
             ],
             check=True,
         )

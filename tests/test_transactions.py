@@ -60,9 +60,7 @@ def test_future_transactions_are_left_for_a_later_sync():
 
 
 def test_import_ids_tell_identical_transactions_apart():
-    transactions = convert(
-        booked("2026-01-02", "-2.50"), booked("2026-01-02", "-2.50"), booked("2026-01-03", "-2.50")
-    )
+    transactions = convert(booked("2026-01-02", "-2.50"), booked("2026-01-02", "-2.50"), booked("2026-01-03", "-2.50"))
 
     assert [t.import_id for t in transactions] == [
         "YNAB:-2500:2026-01-02:1",

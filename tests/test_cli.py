@@ -44,7 +44,9 @@ def test_map_accounts_makes_several_requests_on_one_client(run, write_config, re
 
 def test_errors_show_the_reason_but_not_the_response(run, write_config, gocardless):
     write_config()
-    gocardless.errors[f"accounts/{BANK_A}"] = gocardless_error(429, "Rate limit exceeded", "Try again in 60 seconds", account="secret")
+    gocardless.errors[f"accounts/{BANK_A}"] = gocardless_error(
+        429, "Rate limit exceeded", "Try again in 60 seconds", account="secret"
+    )
 
     result = run("sync")
 
@@ -53,22 +55,28 @@ def test_errors_show_the_reason_but_not_the_response(run, write_config, gocardle
     assert "secret" not in result.output and f"{BANK_A}/" not in result.output
 
 
-@pytest.mark.parametrize("response", [
-    httpx2.Response(502, text="<html>Bad gateway</html>"),
-    httpx2.Response(520, text="Not a standard status"),
-    httpx2.Response(200, text="<html>Maintenance</html>"),
-    httpx2.Response(200, json=[{"unexpected": True}]),
-])
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx2.Response(502, text="<html>Bad gateway</html>"),
+        httpx2.Response(520, text="Not a standard status"),
+        httpx2.Response(200, text="<html>Maintenance</html>"),
+        httpx2.Response(200, json=[{"unexpected": True}]),
+    ],
+)
 def test_unexpected_responses_are_errors_not_tracebacks(run, write_config, gocardless, monkeypatch, response):
     write_config()
-    monkeypatch.setattr(type(gocardless), "__call__", lambda self, request: (
-        httpx2.Response(200, json={"access": "gc-token"}) if "token" in request.url.path else response
-    ))
+    monkeypatch.setattr(
+        type(gocardless),
+        "__call__",
+        lambda self, request: (
+            httpx2.Response(200, json={"access": "gc-token"}) if "token" in request.url.path else response
+        ),
+    )
 
     result = run("list-institutions")
 
     assert result.exit_code == 1 and result.output.startswith("Error: GoCardless")
-
 
 
 def test_configure_from_scratch(run, read_config):
@@ -124,7 +132,9 @@ def test_add_connection_replaces_an_expired_connection(run, write_config, read_c
 
 def test_add_connection_does_not_discard_a_connection_it_cannot_check(run, write_config, read_config, gocardless):
     write_config()
-    gocardless.errors[f"requisitions/{REQUISITION}"] = gocardless_error(503, "Service unavailable", "Institution service unavailable.")
+    gocardless.errors[f"requisitions/{REQUISITION}"] = gocardless_error(
+        503, "Service unavailable", "Institution service unavailable."
+    )
     before = read_config()
 
     result = run("add-connection", input="gb\n1\n")
@@ -186,12 +196,15 @@ def test_map_accounts_works_when_the_bank_limits_details(run, write_config, goca
     assert result.exit_code == 0 and "Name: Sam" in result.output
 
 
-@pytest.mark.parametrize("missing", [
-    {"ynab": {}},
-    {"gocardless": {"secret_id": None}},
-    {"gocardless": {"requisition_id": None}},
-    {"account_mappings": None},
-])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"ynab": {}},
+        {"gocardless": {"secret_id": None}},
+        {"gocardless": {"requisition_id": None}},
+        {"account_mappings": None},
+    ],
+)
 def test_sync_fails_when_setup_is_incomplete(run, write_config, missing):
     write_config(**missing)
 

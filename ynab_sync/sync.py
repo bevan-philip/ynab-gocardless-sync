@@ -55,9 +55,7 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
             since = _fetch_from(config, ynab_account_id)
             click.echo(f"Fetching transactions for account {bank_account_id} since {since}")
             try:
-                imported = _sync_account(
-                    gocardless, ynab, plan_id, currency, bank_account_id, ynab_account_id, since
-                )
+                imported = _sync_account(gocardless, ynab, plan_id, currency, bank_account_id, ynab_account_id, since)
             except SyncError as e:
                 if _access_expired(e):
                     raise SyncError(

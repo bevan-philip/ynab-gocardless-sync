@@ -849,6 +849,7 @@ dev = [
     { name = "jsonschema", extra = ["format"] },
     { name = "openapi-python-client" },
     { name = "pytest" },
+    { name = "ruff" },
 ]
 
 [package.metadata]
@@ -864,4 +865,5 @@ dev = [
     { name = "jsonschema", extras = ["format"], specifier = ">=4.26.0" },
     { name = "openapi-python-client", specifier = "==0.30.0" },
     { name = "pytest", specifier = ">=9.2.0" },
+    { name = "ruff", specifier = ">=0.17.8" },
 ]

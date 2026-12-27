@@ -30,8 +30,17 @@ POST_TRANSACTIONS = validator("ynab-openapi.json", "PostTransactionsWrapper")
 GOCARDLESS = {
     name: validator("gocardless-openapi.json", name)
     for name in (
-        "Account", "AccountBalance", "AccountDetail", "AccountTransactions", "ErrorResponse", "Integration",
-        "JWTObtainPairRequest", "Requisition", "RequisitionRequest", "SpectacularJWTObtain", "SpectacularRequisition",
+        "Account",
+        "AccountBalance",
+        "AccountDetail",
+        "AccountTransactions",
+        "ErrorResponse",
+        "Integration",
+        "JWTObtainPairRequest",
+        "Requisition",
+        "RequisitionRequest",
+        "SpectacularJWTObtain",
+        "SpectacularRequisition",
     )
 }
 
@@ -90,7 +99,9 @@ class FakeGoCardless:
         if path == "token/new/":
             GOCARDLESS["JWTObtainPairRequest"].validate(json.loads(request.content))
             if json.loads(request.content) != {"secret_id": "id", "secret_key": "key"}:
-                return reply(401, "ErrorResponse", gocardless_error(401, "Authentication failed", "No active account found")[1])
+                return reply(
+                    401, "ErrorResponse", gocardless_error(401, "Authentication failed", "No active account found")[1]
+                )
             return reply(200, "SpectacularJWTObtain", {"access": "gc-token"})
         if request.headers.get("Authorization") != "Bearer gc-token":
             return reply(401, "ErrorResponse", gocardless_error(401, "Invalid token", "Token is invalid or expired")[1])
@@ -134,14 +145,27 @@ class FakeYNAB:
             return self.error(401, "Unauthorized")
         path = request.url.path.removeprefix("/v1/")
         if path == "plans/plan-1/settings":
-            return httpx2.Response(200, json={"data": {"settings": {
-                "date_format": {"format": "DD/MM/YYYY"},
-                "currency_format": self.currency and {
-                    "iso_code": self.currency, "example_format": "123,456.78", "decimal_digits": 2,
-                    "decimal_separator": ".", "symbol_first": True, "group_separator": ",",
-                    "currency_symbol": "£", "display_symbol": True,
+            return httpx2.Response(
+                200,
+                json={
+                    "data": {
+                        "settings": {
+                            "date_format": {"format": "DD/MM/YYYY"},
+                            "currency_format": self.currency
+                            and {
+                                "iso_code": self.currency,
+                                "example_format": "123,456.78",
+                                "decimal_digits": 2,
+                                "decimal_separator": ".",
+                                "symbol_first": True,
+                                "group_separator": ",",
+                                "currency_symbol": "£",
+                                "display_symbol": True,
+                            },
+                        }
+                    }
                 },
-            }}})
+            )
         assert path in ("plans/plan-1/transactions", "budgets/plan-1/transactions"), path
 
         body = json.loads(request.content)
@@ -157,11 +181,16 @@ class FakeYNAB:
             else:
                 created.append(txn)
         self.rows += created
-        return httpx2.Response(201, json={"data": {
-            "transaction_ids": [f"t{i}" for i in range(len(created))],
-            "duplicate_import_ids": duplicates,
-            "server_knowledge": 1,
-        }})
+        return httpx2.Response(
+            201,
+            json={
+                "data": {
+                    "transaction_ids": [f"t{i}" for i in range(len(created))],
+                    "duplicate_import_ids": duplicates,
+                    "server_knowledge": 1,
+                }
+            },
+        )
 
     @staticmethod
     def error(status, detail):
@@ -211,7 +240,10 @@ def write_config(config_file):
             "sync_start_date": "2026-01-01",
             "ynab": {"api_key": "ynab-key", "budget_id": "plan-1"},
             "gocardless": {
-                "secret_id": "id", "secret_key": "key", "requisition_id": REQUISITION, **gocardless_overrides,
+                "secret_id": "id",
+                "secret_key": "key",
+                "requisition_id": REQUISITION,
+                **gocardless_overrides,
             },
             "account_mappings": {BANK_A: YNAB_A},
             **overrides,
