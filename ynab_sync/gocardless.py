@@ -1,6 +1,6 @@
 """Client for the GoCardless Bank Account Data API."""
 
-import httpx
+import httpx2
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
 
@@ -13,7 +13,7 @@ class GoCardlessClient:
 
     BASE_URL: str = "https://bankaccountdata.gocardless.com/api/v2"
     headers: Dict[str, str] = field(default_factory=lambda: { "Content-Type": "application/json" })
-    client: httpx.AsyncClient = field(default_factory=lambda: httpx.AsyncClient(timeout=None))
+    client: httpx2.AsyncClient = field(default_factory=lambda: httpx2.AsyncClient(timeout=None))
 
     @classmethod
     async def create(cls, secret_id: str, secret_key: str):

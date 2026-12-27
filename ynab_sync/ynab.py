@@ -1,6 +1,6 @@
 """The parts of the YNAB API this tool uses."""
 
-import httpx
+import httpx2
 from typing import List, Dict, Any
 from dataclasses import dataclass, field
 
@@ -12,7 +12,7 @@ class YNABClient:
     BASE_URL: str = "https://api.ynab.com/v1"
 
     headers: Dict[str, str] = field(default_factory=lambda: { "Content-Type": "application/json" })
-    client: httpx.AsyncClient = field(default_factory=lambda: httpx.AsyncClient(timeout=None))
+    client: httpx2.AsyncClient = field(default_factory=lambda: httpx2.AsyncClient(timeout=None))
 
     def __post_init__(self):
         self.headers = {

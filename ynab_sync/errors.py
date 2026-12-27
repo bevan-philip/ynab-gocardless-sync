@@ -3,7 +3,7 @@
 import logging
 
 import click
-import httpx
+import httpx2
 
 logger = logging.getLogger(__name__)
 
@@ -12,14 +12,14 @@ class SyncError(click.ClickException):
     """Something the user can act on. Click prints the message and exits with 1."""
 
 
-def log_and_raise_for_status(response: httpx.Response) -> None:
+def log_and_raise_for_status(response: httpx2.Response) -> None:
     """
     Check the response status and raise an exception if needed.
     If the response indicates an error, log the response content before raising.
     """
     try:
         response.raise_for_status()
-    except httpx.HTTPStatusError as e:
+    except httpx2.HTTPStatusError as e:
         # Log the error with detailed information
         logger.error(
             f"HTTP Error: {e.response.status_code} {e.response.reason_phrase}\n"
