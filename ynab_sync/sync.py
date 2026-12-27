@@ -2,6 +2,7 @@
 
 from datetime import date
 from typing import Dict
+from uuid import UUID
 
 import click
 
@@ -47,18 +48,18 @@ def sync_transactions() -> Dict[str, int]:
         
         ynab_transactions = prepare_ynab_transactions(
             transactions,
-            ynab_account_id
+            UUID(ynab_account_id)
         )
 
         if not ynab_transactions:
             continue
             
-        ynab_client.create_transactions(
+        result = ynab_client.create_transactions(
             config["ynab"]["budget_id"],
             ynab_transactions
         )
 
-        total_added += len(ynab_transactions)
+        total_added += result.added
     
     # Update last sync time on success
     update_last_sync()

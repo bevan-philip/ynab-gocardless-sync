@@ -1,30 +1,41 @@
-"""The parts of the YNAB API this tool uses."""
+"""The parts of the YNAB API this tool uses, on top of the generated client."""
 
-from typing import Any
+from dataclasses import dataclass
+from types import ModuleType
+from typing import Any, Self
 
-import httpx2
-
-from .errors import ApiError, SyncError
-from .http import TIMEOUT
+from .http import TIMEOUT, call
+from .ynab_api import AuthenticatedClient
+from .ynab_api.api.transactions import create_transaction
+from .ynab_api.models import NewTransaction, PostTransactionsWrapper
 
 BASE_URL = "https://api.ynab.com/v1"
 
 
+@dataclass(frozen=True)
+class ImportResult:
+    added: int
+    duplicates: int
+
+
 class YNABClient:
     def __init__(self, api_key: str):
-        self._headers = {"Authorization": f"Bearer {api_key}"}
+        self._client = AuthenticatedClient(base_url=BASE_URL, token=api_key, timeout=TIMEOUT)
 
-    def create_transactions(self, budget_id: str, transactions: list[dict[str, Any]]) -> dict[str, Any]:
-        """Create transactions in YNAB."""
-        try:
-            response = httpx2.post(
-                f"{BASE_URL}/budgets/{budget_id}/transactions",
-                headers=self._headers,
-                json={"transactions": transactions},
-                timeout=TIMEOUT,
-            )
-        except httpx2.HTTPError as e:
-            raise SyncError(f"Could not reach YNAB: {e or type(e).__name__}") from e
-        if not response.is_success:
-            raise ApiError("YNAB", response.status_code)
-        return response.json()
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._client.get_httpx_client().close()
+
+    def create_transactions(self, plan_id: str, transactions: list[NewTransaction]) -> ImportResult:
+        """Create transactions, skipping any whose import_id the account already has."""
+        body = PostTransactionsWrapper(transactions=transactions)
+        data = self._call(create_transaction, plan_id, body=body).data
+        return ImportResult(
+            added=len(data.transaction_ids),
+            duplicates=len(data.duplicate_import_ids or []),
+        )
+
+    def _call(self, endpoint: ModuleType, *args: Any, **kwargs: Any) -> Any:
+        return call("YNAB", endpoint, *args, client=self._client, **kwargs)

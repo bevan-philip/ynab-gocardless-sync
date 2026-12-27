@@ -1,19 +1,21 @@
+from datetime import date
+from uuid import UUID
+
+from tests.conftest import YNAB_A, booked
 from ynab_sync.gocardless_api.models import TransactionSchema
 from ynab_sync.transactions import prepare_ynab_transactions
 
+ACCOUNT = UUID(YNAB_A)
 
-def test_converts_booked_transactions():
-    booked = TransactionSchema.from_dict({
-        "bookingDate": "2026-01-02",
-        "transactionAmount": {"amount": "-50.25", "currency": "GBP"},
-        "remittanceInformationUnstructured": "Grocery Store",
-    })
 
-    [txn] = prepare_ynab_transactions([booked], "ynab-1")
+def convert(*transactions):
+    return prepare_ynab_transactions([TransactionSchema.from_dict(t) for t in transactions], ACCOUNT)
 
-    assert txn == {
-        "account_id": "ynab-1",
-        "date": "2026-01-02",
-        "amount": -50250,
-        "payee_name": "Grocery Store",
-    }
+
+def test_converts_a_transaction():
+    [txn] = convert(booked("2026-01-02", "-50.25"))
+
+    assert txn.account_id == ACCOUNT
+    assert txn.date == date(2026, 1, 2)
+    assert txn.amount == -50250
+    assert txn.payee_name == "Shop"
