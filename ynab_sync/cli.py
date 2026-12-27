@@ -1,5 +1,4 @@
 import click
-import asyncio
 import logging
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta, UTC
@@ -7,6 +6,7 @@ from datetime import datetime, timedelta, UTC
 from .logging_config import configure_logging
 from .config import load_config, save_config
 from .sync import sync_transactions
+from .errors import SyncError
 from .gocardless import GoCardlessClient
 
 @click.group()
@@ -45,11 +45,11 @@ def list_institutions(country, name):
     )
     
     try:
-        institutions = asyncio.run(client.get_institutions(country))
+        institutions = client.get_institutions(country)
         if name:
             institutions = [
                 inst for inst in institutions 
-                if name.lower() in inst['name'].lower()
+                if name.lower() in inst.name.lower()
             ]
             
         if not institutions:
@@ -61,11 +61,13 @@ def list_institutions(country, name):
                   (f" matching '{name}'" if name else "") + ":")
         click.echo("-" * 80)
         for inst in institutions:
-            click.echo(f"ID: {inst['id']}")
-            click.echo(f"Name: {inst['name']}")
-            click.echo(f"BIC: {inst['bic']}")
-            click.echo(f"Transaction History: {inst['transaction_total_days']} days")
+            click.echo(f"ID: {inst.id}")
+            click.echo(f"Name: {inst.name}")
+            click.echo(f"BIC: {inst.bic or 'Unknown'}")
+            click.echo(f"Transaction History: {inst.transaction_total_days} days")
             click.echo("-" * 80)
+    except SyncError:
+        raise
     except Exception as e:
         click.echo(f"Error fetching institutions: {str(e)}", err=True)
         raise click.Abort()
@@ -135,8 +137,8 @@ def add_connection():
         
         # Check if the existing requisition is valid
         try:
-            requisition = asyncio.run(client.get_requisition(config["gocardless"]["requisition_id"]))
-            if requisition.get("accounts"):
+            requisition = client.get_requisition(config["gocardless"]["requisition_id"])
+            if requisition.accounts:
                 if click.confirm("You already have a bank connection. Do you want to create a new one?", default=False):
                     # Clear existing connection
                     if "requisition_id" in config["gocardless"]:
@@ -170,7 +172,7 @@ def add_connection():
         country = click.prompt("Enter country code (e.g. gb, us)", default="gb")
         
         # Get institutions
-        institutions = asyncio.run(client.get_institutions(country))
+        institutions = client.get_institutions(country)
         
         if not institutions:
             click.echo(f"No institutions found for {country.upper()}")
@@ -179,7 +181,7 @@ def add_connection():
         # Display institutions
         click.echo("\n=== Available Institutions ===")
         for i, inst in enumerate(institutions, 1):
-            click.echo(f"{i}. {inst['name']} ({inst['id']})")
+            click.echo(f"{i}. {inst.name} ({inst.id})")
         
         # Let user select an institution
         selection = click.prompt(
@@ -193,23 +195,25 @@ def add_connection():
             return
         
         selected_institution = institutions[selection - 1]
-        click.echo(f"Selected: {selected_institution['name']}")
+        click.echo(f"Selected: {selected_institution.name}")
         
         # Create a requisition
-        requisition = asyncio.run(client.create_requisition(
+        requisition = client.create_requisition(
             redirect_url="https://localhost",
-            institution_id=selected_institution["id"]
-        ))
+            institution_id=selected_institution.id
+        )
         
         # Save the institution ID and requisition ID to config
-        config["gocardless"]["institution_id"] = selected_institution["id"]
-        config["gocardless"]["requisition_id"] = requisition["id"]
+        config["gocardless"]["institution_id"] = selected_institution.id
+        config["gocardless"]["requisition_id"] = str(requisition.id)
         save_config(config)
         
         # The user needs to complete authentication
-        click.echo(f"\nPlease complete authentication by visiting: {requisition['link']}")
+        click.echo(f"\nPlease complete authentication by visiting: {requisition.link}")
         click.echo("After authentication, run 'ynab-sync map-accounts' to map your accounts.")
         
+    except SyncError:
+        raise
     except Exception as e:
         click.echo(f"Error connecting to bank: {str(e)}", err=True)
         raise click.Abort()
@@ -229,34 +233,34 @@ def map_accounts():
     
     try:
         # Get bank accounts
-        requisition = asyncio.run(client.get_requisition(config["gocardless"]["requisition_id"]))
-        if not requisition.get("accounts"):
+        requisition = client.get_requisition(config["gocardless"]["requisition_id"])
+        if not requisition.accounts:
             click.echo("No bank accounts found. Please complete authentication first by running 'ynab-sync add-connection'.")
             return
 
         # Get account details
         bank_accounts = []
-        for account_id in requisition["accounts"]:
-            account_details = asyncio.run(client.get_account_details(account_id))
-            balances = asyncio.run(client.get_account_balances(account_id))
+        for account_id in map(str, requisition.accounts):
+            account_details = client.get_account(account_id)
+            balances = client.get_account_balances(account_id)
             
             # Get the most recent balance
             current_balance = None
-            if balances.get("balances"):
+            if balances:
                 # Sort by reference date and get the most recent
                 latest_balance = sorted(
-                    balances["balances"],
-                    key=lambda x: x.get("referenceDate", ""),
+                    balances,
+                    key=lambda x: x.reference_date or "",
                     reverse=True
                 )[0]
-                current_balance = latest_balance["balanceAmount"]
+                current_balance = latest_balance.balance_amount
             
             bank_accounts.append({
                 "id": account_id,
-                "name": account_details.get("ownerName", "Unknown Account"),
-                "iban": account_details.get("iban", "No IBAN"),
-                "currency": account_details.get("currency", "Unknown"),
-                "status": account_details.get("status", "Unknown"),
+                "name": account_details.owner_name or "Unknown Account",
+                "iban": account_details.iban or "No IBAN",
+                "currency": "Unknown",
+                "status": account_details.status or "Unknown",
                 "balance": current_balance
             })
 
@@ -271,7 +275,7 @@ def map_accounts():
             click.echo(f"  Currency: {bank_account['currency']}")
             click.echo(f"  Status: {bank_account['status']}")
             if bank_account['balance']:
-                click.echo(f"  Balance: {bank_account['balance']['amount']} {bank_account['balance']['currency']}")
+                click.echo(f"  Balance: {bank_account['balance'].amount} {bank_account['balance'].currency}")
             ynab_account_id = click.prompt(
                 "Enter YNAB Account ID for this bank account (use unmapped if you want to ignore this account)",
                 type=str,
@@ -289,6 +293,8 @@ def map_accounts():
         click.echo("\nAccount mappings saved successfully!")
         click.echo("You can now run 'ynab-sync sync' to sync transactions.")
 
+    except SyncError:
+        raise
     except Exception as e:
         click.echo(f"Error configuring account mappings: {str(e)}", err=True)
         raise click.Abort()
@@ -312,8 +318,10 @@ def sync():
         return
     
     try:
-        result = asyncio.run(sync_transactions())
+        result = sync_transactions()
         click.echo(f"Successfully added {result['added']} transactions to YNAB.")
+    except SyncError:
+        raise
     except Exception as e:
         click.echo(f"Error during sync: {str(e)}", err=True)
         raise click.Abort()

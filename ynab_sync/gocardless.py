@@ -1,151 +1,77 @@
-"""Client for the GoCardless Bank Account Data API."""
+"""The parts of the GoCardless Bank Account Data API this tool uses, on top of the generated client."""
 
-import httpx2
-from typing import List, Dict, Any, Optional
-from dataclasses import dataclass, field
+from datetime import date
+from types import ModuleType
+from typing import Any, Self
 
-from .errors import log_and_raise_for_status
+from .gocardless_api import AuthenticatedClient, Client
+from .gocardless_api.api.accounts import (
+    retrieve_account_balances,
+    retrieve_account_metadata,
+    retrieve_account_transactions,
+)
+from .gocardless_api.api.institutions import retrieve_all_supported_institutions_in_a_given_country
+from .gocardless_api.api.requisitions import create_requisition, requisition_by_id
+from .gocardless_api.api.token import obtain_new_accessrefresh_token_pair
+from .gocardless_api.models import (
+    Account,
+    BalanceSchema,
+    Integration,
+    JWTObtainPairRequest,
+    Requisition,
+    RequisitionRequest,
+    SpectacularRequisition,
+    TransactionSchema,
+)
+from .http import TIMEOUT, call
 
-@dataclass
+BASE_URL = "https://bankaccountdata.gocardless.com"
+
+
 class GoCardlessClient:
-    secret_id: str
-    secret_key: str
+    """Fetches an access token on first use, so callers need not think about it."""
 
-    BASE_URL: str = "https://bankaccountdata.gocardless.com/api/v2"
-    headers: Dict[str, str] = field(default_factory=lambda: { "Content-Type": "application/json" })
-    client: httpx2.AsyncClient = field(default_factory=lambda: httpx2.AsyncClient(timeout=None))
+    def __init__(self, secret_id: str, secret_key: str):
+        self._credentials = JWTObtainPairRequest(secret_id=secret_id, secret_key=secret_key)
+        self._client: AuthenticatedClient | None = None
 
-    @classmethod
-    async def create(cls, secret_id: str, secret_key: str):
-        instance = cls(secret_id, secret_key)
-        await instance.get_access_token()
-        return instance
+    def __enter__(self) -> Self:
+        return self
 
-    async def get_access_token(self) -> None:
-        """Get a new access token using the secret credentials."""
-        response = await self.client.post(
-            f"{self.BASE_URL}/token/new/",
-            headers=self.headers,
-            json={
-                    "secret_id": self.secret_id,
-                    "secret_key": self.secret_key
-                }
-        )
-        log_and_raise_for_status(response)
-        data = response.json()
-        self.headers["Authorization"] = f"Bearer {data['access']}"
+    def __exit__(self, *exc: object) -> None:
+        if self._client:
+            self._client.get_httpx_client().close()
 
-    async def get_institutions(self, country_code: str = "gb") -> List[Dict[str, Any]]:
-        """Get list of available financial institutions for a country."""
-            
-        response = await self.client.get(
-            f"{self.BASE_URL}/institutions/",
-            headers=self.headers,
-            params={"country": country_code}
-        )
-        log_and_raise_for_status(response)
-        return response.json()
+    def get_institutions(self, country_code: str = "gb") -> list[Integration]:
+        """List the banks available in a country."""
+        return self._call(retrieve_all_supported_institutions_in_a_given_country, country=country_code)
 
-    async def create_end_user_agreement(
-        self,
-        institution_id: str,
-        max_historical_days: Optional[int] = None,
-        access_valid_for_days: Optional[int] = None,
-        access_scope: Optional[List[str]] = None
-    ) -> Dict[str, Any]:
-        """Create an end user agreement with custom terms."""
-            
-        payload = {"institution_id": institution_id}
-        if max_historical_days:
-            payload["max_historical_days"] = max_historical_days
-        if access_valid_for_days:
-            payload["access_valid_for_days"] = access_valid_for_days
-        if access_scope:
-            payload["access_scope"] = access_scope
+    def create_requisition(self, redirect_url: str, institution_id: str) -> SpectacularRequisition:
+        """Start linking a bank. The user completes it by visiting the returned link."""
+        body = RequisitionRequest(redirect=redirect_url, institution_id=institution_id)
+        return self._call(create_requisition, body=body)
 
-        response = await self.client.post(
-            f"{self.BASE_URL}/agreements/enduser/",
-            headers=self.headers,
-            json=payload
-        )
-        log_and_raise_for_status(response)
-        return response.json()
+    def get_requisition(self, requisition_id: str) -> Requisition:
+        """Get the state of a bank link and the accounts it covers."""
+        return self._call(requisition_by_id, requisition_id)
 
-    async def create_requisition(
-        self,
-        redirect_url: str,
-        institution_id: str,
-        reference: Optional[str] = None,
-        agreement_id: Optional[str] = None,
-        user_language: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """Create a requisition for account linking."""
-            
-        payload = {
-            "redirect": redirect_url,
-            "institution_id": institution_id
-        }
-        if reference:
-            payload["reference"] = reference
-        if agreement_id:
-            payload["agreement"] = agreement_id
-        if user_language:
-            payload["user_language"] = user_language
+    def get_account(self, account_id: str) -> Account:
+        """Get an account's GoCardless record, such as its IBAN and status."""
+        return self._call(retrieve_account_metadata, account_id)
 
-        response = await self.client.post(
-            f"{self.BASE_URL}/requisitions/",
-            headers=self.headers,
-            json=payload
-        )
-        log_and_raise_for_status(response)
-        return response.json()
+    def get_account_balances(self, account_id: str) -> list[BalanceSchema]:
+        """Get an account's balances."""
+        return self._call(retrieve_account_balances, account_id).balances or []
 
-    async def get_requisition(self, requisition_id: str) -> Dict[str, Any]:
-        """Get details of a specific requisition."""
-            
-        response = await self.client.get(
-            f"{self.BASE_URL}/requisitions/{requisition_id}/",
-            headers=self.headers
-        )
-        log_and_raise_for_status(response)
-        return response.json()
+    def get_booked_transactions(self, account_id: str, date_from: date) -> list[TransactionSchema]:
+        """Get an account's booked transactions from a date onwards."""
+        return self._call(retrieve_account_transactions, account_id, date_from=date_from).transactions.booked
 
-    async def get_account_transactions(self, account_id: str, date_from: Optional[str] = None) -> Dict[str, Any]:
-        """Get transactions for a specific account.
-        
-        Args:
-            account_id: The ID of the account to get transactions for
-            date_from: Optional ISO 8601 format date to filter transactions from
-        """
-            
-        params = {}
-        if date_from:
-            params["date_from"] = date_from
-
-        response = await self.client.get(
-            f"{self.BASE_URL}/accounts/{account_id}/transactions/",
-            headers=self.headers,
-            params=params
-        )
-        log_and_raise_for_status(response)
-        return response.json()
-
-    async def get_account_details(self, account_id: str) -> Dict[str, Any]:
-        """Get details for a specific account."""
-            
-        response = await self.client.get(
-            f"{self.BASE_URL}/accounts/{account_id}/",
-            headers=self.headers
-        )
-        log_and_raise_for_status(response)
-        return response.json()
-
-    async def get_account_balances(self, account_id: str) -> Dict[str, Any]:
-        """Get balances for a specific account."""
-            
-        response = await self.client.get(
-            f"{self.BASE_URL}/accounts/{account_id}/balances/",
-            headers=self.headers
-        )
-        log_and_raise_for_status(response)
-        return response.json()
+    def _call(self, endpoint: ModuleType, *args: Any, **kwargs: Any) -> Any:
+        if self._client is None:
+            with Client(base_url=BASE_URL, timeout=TIMEOUT) as anonymous:
+                token = call(
+                    "GoCardless", obtain_new_accessrefresh_token_pair, client=anonymous, body=self._credentials
+                )
+            self._client = AuthenticatedClient(base_url=BASE_URL, token=token.access, timeout=TIMEOUT)
+        return call("GoCardless", endpoint, *args, client=self._client, **kwargs)

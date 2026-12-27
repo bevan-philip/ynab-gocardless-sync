@@ -2,21 +2,23 @@
 
 from typing import List, Dict, Any
 
+from .gocardless_api.models import TransactionSchema
+
 def prepare_ynab_transactions(
-    bank_transactions: Dict[str, List[Dict[str, Any]]],
+    booked: List[TransactionSchema],
     account_id: str
 ) -> List[Dict[str, Any]]:
     """Convert bank transactions to YNAB format."""
     ynab_transactions = []
     
     # Process booked transactions
-    for txn in bank_transactions.get("transactions", {}).get("booked", []):
+    for txn in booked:
         # Convert amount from string to float and handle negative amounts
         ynab_transactions.append({
             "account_id": account_id,
-            "date": txn["bookingDate"],  # Already in YYYY-MM-DD format
-            "amount": int(float(txn["transactionAmount"]["amount"]) * 1000),  # Convert to milliunits
-            "payee_name": txn.get("debtorName", txn.get("remittanceInformationUnstructured", "Unknown")),
+            "date": txn.booking_date,  # Already in YYYY-MM-DD format
+            "amount": int(float(txn.transaction_amount.amount) * 1000),  # Convert to milliunits
+            "payee_name": txn.debtor_name or txn.remittance_information_unstructured or "Unknown",
         })
     
     return ynab_transactions

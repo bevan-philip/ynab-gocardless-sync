@@ -26,6 +26,7 @@ testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
+    "jsonschema[format]>=4.26.0",
     "openapi-python-client==0.30.0",
     "pytest>=9.2.0",
 ]

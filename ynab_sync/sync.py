@@ -1,5 +1,6 @@
 """Copies transactions from each mapped bank account into YNAB."""
 
+from datetime import date
 from typing import Dict
 
 import click
@@ -9,13 +10,13 @@ from .gocardless import GoCardlessClient
 from .transactions import prepare_ynab_transactions
 from .ynab import YNABClient
 
-async def sync_transactions() -> Dict[str, int]:
+def sync_transactions() -> Dict[str, int]:
     """Sync transactions from GoCardless to YNAB."""
     config = load_config()
     
     # Initialize API clients
     ynab_client = YNABClient(config["ynab"]["api_key"])
-    gocardless_client = await GoCardlessClient.create(
+    gocardless_client = GoCardlessClient(
         secret_id=config["gocardless"]["secret_id"],
         secret_key=config["gocardless"]["secret_key"]
     )
@@ -34,9 +35,9 @@ async def sync_transactions() -> Dict[str, int]:
 
         click.echo(f"Fetching transactions for account {bank_account_id} since {last_sync}")
         
-        transactions = await gocardless_client.get_account_transactions(
+        transactions = gocardless_client.get_booked_transactions(
             bank_account_id,
-            date_from=last_sync
+            date_from=date.fromisoformat(last_sync)
         )
         
         if not transactions:
@@ -52,7 +53,7 @@ async def sync_transactions() -> Dict[str, int]:
         if not ynab_transactions:
             continue
             
-        result = await ynab_client.create_transactions(
+        ynab_client.create_transactions(
             config["ynab"]["budget_id"],
             ynab_transactions
         )

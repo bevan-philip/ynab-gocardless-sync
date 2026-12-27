@@ -1,31 +1,30 @@
 """The parts of the YNAB API this tool uses."""
 
+from typing import Any
+
 import httpx2
-from typing import List, Dict, Any
-from dataclasses import dataclass, field
 
-from .errors import log_and_raise_for_status
+from .errors import ApiError, SyncError
+from .http import TIMEOUT
 
-@dataclass
+BASE_URL = "https://api.ynab.com/v1"
+
+
 class YNABClient:
-    api_key: str
-    BASE_URL: str = "https://api.ynab.com/v1"
+    def __init__(self, api_key: str):
+        self._headers = {"Authorization": f"Bearer {api_key}"}
 
-    headers: Dict[str, str] = field(default_factory=lambda: { "Content-Type": "application/json" })
-    client: httpx2.AsyncClient = field(default_factory=lambda: httpx2.AsyncClient(timeout=None))
-
-    def __post_init__(self):
-        self.headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
-    
-    async def create_transactions(self, budget_id: str, transactions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def create_transactions(self, budget_id: str, transactions: list[dict[str, Any]]) -> dict[str, Any]:
         """Create transactions in YNAB."""
-        response = await self.client.post(
-            f"{self.BASE_URL}/budgets/{budget_id}/transactions",
-            headers=self.headers,
-            json={"transactions": transactions}
-        )
-        log_and_raise_for_status(response)
+        try:
+            response = httpx2.post(
+                f"{BASE_URL}/budgets/{budget_id}/transactions",
+                headers=self._headers,
+                json={"transactions": transactions},
+                timeout=TIMEOUT,
+            )
+        except httpx2.HTTPError as e:
+            raise SyncError(f"Could not reach YNAB: {e or type(e).__name__}") from e
+        if not response.is_success:
+            raise ApiError("YNAB", response.status_code)
         return response.json()
