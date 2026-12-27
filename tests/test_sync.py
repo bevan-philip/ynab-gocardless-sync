@@ -108,3 +108,24 @@ def test_refuses_two_bank_accounts_in_one_ynab_account(run, write_config, gocard
 
     assert result.exit_code == 1 and "More than one bank account" in result.output
     assert gocardless.requests == []
+
+
+def test_refuses_transactions_in_another_currency(run, write_config, gocardless, ynab):
+    write_config()
+    ynab.currency = "EUR"
+    gocardless.accounts[BANK_A] = [booked(TODAY, "-5.00")]
+
+    result = run("sync")
+
+    assert result.exit_code == 1
+    assert "has GBP transactions, but the YNAB plan is in EUR" in result.output
+    assert ynab.rows == []
+
+
+def test_syncs_when_the_plan_has_no_currency(run, write_config, gocardless, ynab):
+    write_config()
+    ynab.currency = None
+    gocardless.accounts[BANK_A] = [booked(TODAY, "-5.00")]
+
+    assert run("sync").exit_code == 0
+    assert ynab.amounts() == {-5000: 1}

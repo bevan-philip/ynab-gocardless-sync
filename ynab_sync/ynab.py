@@ -6,6 +6,7 @@ from typing import Any, Self
 
 from .http import TIMEOUT, call
 from .ynab_api import AuthenticatedClient
+from .ynab_api.api.plans import get_plan_settings_by_id
 from .ynab_api.api.transactions import create_transaction
 from .ynab_api.models import NewTransaction, PostTransactionsWrapper
 
@@ -27,6 +28,11 @@ class YNABClient:
 
     def __exit__(self, *exc: object) -> None:
         self._client.get_httpx_client().close()
+
+    def get_currency(self, plan_id: str) -> str | None:
+        """The plan's ISO currency code, or None if YNAB does not have one."""
+        settings = self._call(get_plan_settings_by_id, plan_id).data.settings
+        return settings.currency_format.iso_code if settings.currency_format else None
 
     def create_transactions(self, plan_id: str, transactions: list[NewTransaction]) -> ImportResult:
         """Create transactions, skipping any whose import_id the account already has."""

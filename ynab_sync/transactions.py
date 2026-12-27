@@ -6,6 +6,7 @@ from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
+from .errors import SyncError
 from .gocardless_api.models import TransactionSchema
 from .ynab_api.models import NewTransaction, TransactionClearedStatus
 
@@ -14,7 +15,9 @@ logger = logging.getLogger(__name__)
 MAX_PAYEE_LENGTH = 200  # From YNAB's schema; the generated client does not enforce it
 
 
-def prepare_ynab_transactions(booked: list[TransactionSchema], account_id: UUID) -> list[NewTransaction]:
+def prepare_ynab_transactions(
+    booked: list[TransactionSchema], account_id: UUID, currency: str | None = None
+) -> list[NewTransaction]:
     """Convert an account's booked transactions to YNAB format.
 
     Each gets an import_id of the form YNAB:[milliunits]:[date]:[occurrence].
@@ -26,6 +29,9 @@ def prepare_ynab_transactions(booked: list[TransactionSchema], account_id: UUID)
 
     The occurrence is only stable if each day's transactions are always
     converted together, so never split an account's day over several calls.
+
+    Raises SyncError if a transaction is not in the given currency, because a
+    YNAB plan has only one and would take the number at face value.
     """
     today = date.today()
     occurrences = Counter()
@@ -37,6 +43,8 @@ def prepare_ynab_transactions(booked: list[TransactionSchema], account_id: UUID)
             continue
         if booked_on > today:
             continue  # YNAB rejects the whole batch. A later sync will pick it up.
+        if currency and txn.transaction_amount.currency != currency:
+            raise SyncError(f"has {txn.transaction_amount.currency} transactions, but the YNAB plan is in {currency}")
         amount = _milliunits(txn)
         occurrences[booked_on, amount] += 1
         result.append(

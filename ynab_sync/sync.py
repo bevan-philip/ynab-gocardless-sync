@@ -49,12 +49,14 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
         GoCardlessClient(config["gocardless"]["secret_id"], config["gocardless"]["secret_key"]) as gocardless,
         YNABClient(config["ynab"]["api_key"]) as ynab,
     ):
+        plan_id = config["ynab"]["budget_id"]
+        currency = ynab.get_currency(plan_id)
         for bank_account_id, ynab_account_id in mappings.items():
             since = _fetch_from(config, ynab_account_id)
             click.echo(f"Fetching transactions for account {bank_account_id} since {since}")
             try:
                 imported = _sync_account(
-                    gocardless, ynab, config["ynab"]["budget_id"], bank_account_id, ynab_account_id, since
+                    gocardless, ynab, plan_id, currency, bank_account_id, ynab_account_id, since
                 )
             except SyncError as e:
                 if _access_expired(e):
@@ -94,12 +96,17 @@ def _sync_account(
     gocardless: GoCardlessClient,
     ynab: YNABClient,
     plan_id: str,
+    currency: str | None,
     bank_account_id: str,
     ynab_account_id: str,
     since: date,
 ) -> ImportResult:
+    try:
+        account_id = UUID(ynab_account_id)
+    except ValueError:
+        raise SyncError(f"{ynab_account_id!r} is not a YNAB account ID. Run 'ynab-sync map-accounts' to fix this.")
     bank_transactions = gocardless.get_booked_transactions(bank_account_id, date_from=since)
-    transactions = prepare_ynab_transactions(bank_transactions, UUID(ynab_account_id))
+    transactions = prepare_ynab_transactions(bank_transactions, account_id, currency)
     if not transactions:
         return ImportResult(added=0, duplicates=0)
     return ynab.create_transactions(plan_id, transactions)
