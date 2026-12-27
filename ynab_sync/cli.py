@@ -6,8 +6,9 @@ from typing import Optional, Dict, Any
 from .logging_config import configure_logging
 from .config import load_config, save_config
 from .sync import sync_transactions
-from .errors import SyncError
+from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
+from .gocardless_api.models import StatusEnum
 
 @click.group()
 @click.option('--verbose', '-v', count=True, help='Increase verbosity (can be used multiple times)')
@@ -118,102 +119,58 @@ def _parse_date(value):
 def add_connection():
     """Connect to GoCardless and authenticate with your bank."""
     config = load_config()
-    
-    # Check if we have the necessary configuration
-    if not config.get("gocardless", {}).get("secret_id") or not config.get("gocardless", {}).get("secret_key"):
-        click.echo("GoCardless credentials not found. Please run 'ynab-sync configure' first.")
-        return
-    
-    # Check if we already have a connection
-    if config.get("gocardless", {}).get("requisition_id"):
-        # Initialize GoCardless client
-        client = GoCardlessClient(
-            secret_id=config["gocardless"]["secret_id"],
-            secret_key=config["gocardless"]["secret_key"]
-        )
-        
-        # Check if the existing requisition is valid
-        try:
-            requisition = client.get_requisition(config["gocardless"]["requisition_id"])
-            if requisition.accounts:
-                if click.confirm("You already have a bank connection. Do you want to create a new one?", default=False):
-                    # Clear existing connection
-                    if "requisition_id" in config["gocardless"]:
-                        del config["gocardless"]["requisition_id"]
-                    if "institution_id" in config["gocardless"]:
-                        del config["gocardless"]["institution_id"]
-                    if "account_mappings" in config:
-                        del config["account_mappings"]
-                    if "accounts_validated" in config:
-                        del config["accounts_validated"]
-                    save_config(config)
-                else:
-                    click.echo("Using existing bank connection.")
-                    click.echo("You can run 'ynab-sync map-accounts' to update your account mappings.")
-                    return
-            # If no accounts, the requisition is invalid, so we'll create a new one
-        except Exception:
-            click.echo("Existing bank connection is invalid. Creating a new one.")
-            # Clear existing connection
-            if "requisition_id" in config["gocardless"]:
-                del config["gocardless"]["requisition_id"]
-    
-    # Initialize GoCardless client
-    client = GoCardlessClient(
-        secret_id=config["gocardless"]["secret_id"],
-        secret_key=config["gocardless"]["secret_key"]
-    )
-    
-    try:
-        # First, let the user select an institution
-        country = click.prompt("Enter country code (e.g. gb, us)", default="gb")
-        
-        # Get institutions
-        institutions = client.get_institutions(country)
-        
-        if not institutions:
-            click.echo(f"No institutions found for {country.upper()}")
+    with _gocardless_client(config) as client:
+        if _has_live_connection(client, config) and not click.confirm(
+            "You already have a bank connection. Do you want to create a new one?", default=False
+        ):
+            click.echo("Using existing bank connection.")
+            click.echo("You can run 'ynab-sync map-accounts' to update your account mappings.")
             return
-        
-        # Display institutions
+
+        country = click.prompt("Enter country code (e.g. gb, us)", default="gb")
+        institutions = client.get_institutions(country)
+        if not institutions:
+            raise SyncError(f"No institutions found for {country.upper()}")
+
         click.echo("\n=== Available Institutions ===")
         for i, inst in enumerate(institutions, 1):
             click.echo(f"{i}. {inst.name} ({inst.id})")
-        
-        # Let user select an institution
         selection = click.prompt(
-            "Select an institution by number",
-            type=int,
-            default=1
+            "Select an institution by number", type=click.IntRange(1, len(institutions)), default=1
         )
-        
-        if selection < 1 or selection > len(institutions):
-            click.echo("Invalid selection")
-            return
-        
-        selected_institution = institutions[selection - 1]
-        click.echo(f"Selected: {selected_institution.name}")
-        
-        # Create a requisition
-        requisition = client.create_requisition(
-            redirect_url="https://localhost",
-            institution_id=selected_institution.id
-        )
-        
-        # Save the institution ID and requisition ID to config
-        config["gocardless"]["institution_id"] = selected_institution.id
-        config["gocardless"]["requisition_id"] = str(requisition.id)
-        save_config(config)
-        
-        # The user needs to complete authentication
-        click.echo(f"\nPlease complete authentication by visiting: {requisition.link}")
-        click.echo("After authentication, run 'ynab-sync map-accounts' to map your accounts.")
-        
-    except SyncError:
-        raise
-    except Exception as e:
-        click.echo(f"Error connecting to bank: {str(e)}", err=True)
-        raise click.Abort()
+        institution = institutions[selection - 1]
+        click.echo(f"Selected: {institution.name}")
+
+        requisition = client.create_requisition("https://localhost", institution.id)
+
+    # Only now is there something to replace the old connection with. The
+    # mappings stay until map-accounts knows which accounts the new one covers.
+    config["gocardless"]["institution_id"] = institution.id
+    config["gocardless"]["requisition_id"] = str(requisition.id)
+    save_config(config)
+
+    click.echo(f"\nPlease complete authentication by visiting: {requisition.link}")
+    click.echo("After authentication, run 'ynab-sync map-accounts' to map your accounts.")
+
+def _gocardless_client(config):
+    secret_id = config["gocardless"].get("secret_id")
+    secret_key = config["gocardless"].get("secret_key")
+    if not secret_id or not secret_key:
+        raise SyncError("GoCardless credentials not found. Please run 'ynab-sync configure' first.")
+    return GoCardlessClient(secret_id, secret_key)
+
+def _has_live_connection(client, config):
+    requisition_id = config["gocardless"].get("requisition_id")
+    if not requisition_id:
+        return False
+    try:
+        if client.get_requisition(requisition_id).status == StatusEnum.LN:
+            return True
+    except ApiError as e:
+        if e.status != 404:
+            raise  # A passing failure says nothing about the connection
+    click.echo("Your existing bank connection has expired or was never completed. Creating a new one.")
+    return False
 
 @cli.command()
 def map_accounts():

@@ -91,3 +91,44 @@ def test_changing_the_start_date_syncs_again_from_there(run, write_config, read_
     run("configure", input="\n" * 4 + "2025-12-01\n")
 
     assert read_config()["account_last_sync"] == {}
+
+
+def test_add_connection_keeps_a_live_connection_by_default(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.link(REQUISITION, [BANK_A])
+
+    result = run("add-connection", input="\n")
+
+    assert "Using existing bank connection" in result.output
+    assert read_config()["gocardless"]["requisition_id"] == REQUISITION
+
+
+def test_add_connection_replaces_an_expired_connection(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.link(REQUISITION, [BANK_A], status="EX")
+
+    result = run("add-connection", input="gb\n1\n")
+
+    assert "has expired" in result.output
+    assert read_config()["gocardless"]["requisition_id"] == NEW_REQUISITION
+    assert read_config()["account_mappings"] == {BANK_A: YNAB_A}
+
+
+def test_add_connection_does_not_discard_a_connection_it_cannot_check(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.errors[f"requisitions/{REQUISITION}"] = gocardless_error(503, "Service unavailable", "Institution service unavailable.")
+    before = read_config()
+
+    result = run("add-connection", input="gb\n1\n")
+
+    assert result.exit_code == 1 and "503" in result.output
+    assert read_config() == before
+
+
+def test_aborting_a_new_connection_keeps_the_old_one(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.link(REQUISITION, [BANK_A])
+    before = read_config()
+
+    assert run("add-connection", input="y\n").exit_code == 1
+    assert read_config() == before
