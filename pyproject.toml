@@ -8,6 +8,7 @@ dependencies = [
     "pyyaml>=6.0.2",
     "click>=8.1.7",
     "httpx2>=2.18.2",
+    "attrs>=22.2.0",
 ]
 
 [project.scripts]
@@ -25,5 +26,6 @@ testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
+    "openapi-python-client==0.30.0",
     "pytest>=9.2.0",
 ]
