@@ -107,17 +107,21 @@ def generate(api: Api, output: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         pruned = Path(tmp) / "openapi.json"
         pruned.write_text(json.dumps(prune(spec, api.operations)))
+        # The generator formats its output with ruff. Do that outside the project,
+        # so that the project's ruff settings do not apply to generated code.
+        client = Path(tmp) / api.package
         subprocess.run(
             [
                 "openapi-python-client", "generate",
                 "--path", str(pruned),
-                "--output-path", str(output),
+                "--output-path", str(client),
                 "--meta", "none",
-                "--overwrite",
             ],
             check=True,
         )
-    shutil.rmtree(output / ".ruff_cache", ignore_errors=True)
+        shutil.rmtree(client / ".ruff_cache", ignore_errors=True)
+        shutil.rmtree(output, ignore_errors=True)
+        shutil.move(client, output)
 
 
 if __name__ == "__main__":
