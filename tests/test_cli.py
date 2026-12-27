@@ -60,6 +60,7 @@ def test_errors_show_the_reason_but_not_the_response(run, write_config, gocardle
     [
         httpx2.Response(502, text="<html>Bad gateway</html>"),
         httpx2.Response(520, text="Not a standard status"),
+        httpx2.Response(204),
         httpx2.Response(200, text="<html>Maintenance</html>"),
         httpx2.Response(200, json=[{"unexpected": True}]),
     ],

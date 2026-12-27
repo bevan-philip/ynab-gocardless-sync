@@ -1,8 +1,7 @@
 """The parts of the YNAB API this tool uses, on top of the generated client."""
 
 from dataclasses import dataclass
-from types import ModuleType
-from typing import Any, Self
+from typing import Self
 
 from .http import TIMEOUT, call
 from .ynab_api import AuthenticatedClient
@@ -31,17 +30,14 @@ class YNABClient:
 
     def get_currency(self, plan_id: str) -> str | None:
         """The plan's ISO currency code, or None if YNAB does not have one."""
-        settings = self._call(get_plan_settings_by_id, plan_id).data.settings
+        settings = call("YNAB", get_plan_settings_by_id.sync_detailed, plan_id, client=self._client).data.settings
         return settings.currency_format.iso_code if settings.currency_format else None
 
     def create_transactions(self, plan_id: str, transactions: list[NewTransaction]) -> ImportResult:
         """Create transactions, skipping any whose import_id the account already has."""
         body = PostTransactionsWrapper(transactions=transactions)
-        data = self._call(create_transaction, plan_id, body=body).data
+        data = call("YNAB", create_transaction.sync_detailed, plan_id, body=body, client=self._client).data
         return ImportResult(
             added=len(data.transaction_ids),
             duplicates=len(data.duplicate_import_ids or []),
         )
-
-    def _call(self, endpoint: ModuleType, *args: Any, **kwargs: Any) -> Any:
-        return call("YNAB", endpoint, *args, client=self._client, **kwargs)
