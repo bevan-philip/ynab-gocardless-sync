@@ -1,6 +1,7 @@
 """The parts of the YNAB API this tool uses, on top of the generated client."""
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Self
 
 from .http import TIMEOUT, call
@@ -16,6 +17,12 @@ BASE_URL = "https://api.ynab.com/v1"
 class ImportResult:
     added: int
     duplicates: int
+
+
+@dataclass(frozen=True)
+class ExistingTransaction:
+    id: str
+    locked: bool  # Changing it would upset something else in YNAB
 
 
 class YNABClient:
@@ -41,3 +48,11 @@ class YNABClient:
             added=len(data.transaction_ids),
             duplicates=len(data.duplicate_import_ids or []),
         )
+
+    def get_transactions(self, plan_id: str, account_id: str, since: date) -> dict[str, ExistingTransaction]:
+        """Get an account's imported transactions by import_id."""
+        raise NotImplementedError
+
+    def delete_transaction(self, plan_id: str, transaction_id: str) -> None:
+        """Delete a transaction, given by YNAB id."""
+        raise NotImplementedError
