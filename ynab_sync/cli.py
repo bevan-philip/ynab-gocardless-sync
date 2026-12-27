@@ -1,5 +1,6 @@
 import click
 import logging
+from datetime import date
 from typing import Optional, Dict, Any
 
 from .logging_config import configure_logging
@@ -74,49 +75,44 @@ def list_institutions(country, name):
 @cli.command()
 def configure():
     """Configure API keys and settings."""
-    # Load existing config
     config = load_config()
+    ynab, gocardless = config["ynab"], config["gocardless"]
 
-    # YNAB Configuration
     click.echo("\n=== YNAB Configuration ===")
-    ynab_api_key = click.prompt(
-        "YNAB API Key",
-        default=config.get("ynab", {}).get("api_key", ""),
+    ynab["api_key"] = _prompt_secret("YNAB API Key", ynab.get("api_key"))
+    ynab["budget_id"] = click.prompt(
+        "YNAB Budget ID (the first ID in the URL when viewing your budget)",
+        default=ynab.get("budget_id") or None,
     )
-    ynab_budget_id = click.prompt(
-        "YNAB Budget ID",
-        default=config.get("ynab", {}).get("budget_id", "")
-    )
-    
-    # GoCardless Configuration
+
     click.echo("\n=== GoCardless Configuration ===")
-    gocardless_secret_id = click.prompt(
-        "GoCardless Secret ID",
-        default=config.get("gocardless", {}).get("secret_id", ""),
-    )
-    gocardless_secret_key = click.prompt(
-        "GoCardless Secret Key",
-        default=config.get("gocardless", {}).get("secret_key", ""),
-    )
-    
-    # Last Sync Configuration
+    gocardless["secret_id"] = _prompt_secret("GoCardless Secret ID", gocardless.get("secret_id"))
+    gocardless["secret_key"] = _prompt_secret("GoCardless Secret Key", gocardless.get("secret_key"))
+
     click.echo("\n=== Sync Configuration ===")
     start_date = click.prompt(
-        "Import transactions from (YYYY-MM-DD format, e.g. 2023-01-01)",
-        default=config["sync_start_date"]
+        "Import transactions from (YYYY-MM-DD)",
+        default=config["sync_start_date"],
+        value_proc=_parse_date,
     )
-
-    config["ynab"]["api_key"] = ynab_api_key
-    config["ynab"]["budget_id"] = ynab_budget_id
-    config["gocardless"]["secret_id"] = gocardless_secret_id
-    config["gocardless"]["secret_key"] = gocardless_secret_key
     if start_date != config["sync_start_date"]:
         config["sync_start_date"] = start_date
         config["account_last_sync"] = {}  # Start again from the new date
-   
-    # Save config
+
     save_config(config)
     click.echo("\nConfiguration saved successfully!")
+
+def _prompt_secret(label, current):
+    """Prompt without showing the current value or what is typed."""
+    if current:
+        label += " (press Enter to keep the current one)"
+    return click.prompt(label, default=current or None, hide_input=True, show_default=False)
+
+def _parse_date(value):
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise click.BadParameter(f"{value!r} is not a date like 2023-01-01")
 
 @cli.command()
 def add_connection():

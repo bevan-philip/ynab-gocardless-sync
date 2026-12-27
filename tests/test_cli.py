@@ -61,3 +61,33 @@ def test_unexpected_responses_are_errors_not_tracebacks(run, write_config, gocar
 
     assert result.exit_code == 1 and result.output.startswith("Error: GoCardless")
 
+
+
+def test_configure_from_scratch(run, read_config):
+    result = run("configure", input="ynab-key\nplan-1\nid\nkey\nyesterday\n2026-01-01\n")
+
+    assert result.exit_code == 0, result.output
+    assert "is not a date" in result.output
+    config = read_config()
+    assert config["ynab"] == {"api_key": "ynab-key", "budget_id": "plan-1"}
+    assert config["gocardless"] == {"secret_id": "id", "secret_key": "key"}
+    assert config["sync_start_date"] == "2026-01-01"
+
+
+def test_configure_keeps_current_values_without_showing_secrets(run, write_config, read_config):
+    write_config(account_last_sync={YNAB_A: "2026-02-01"}, ynab={"api_key": "hunter2", "budget_id": "plan-1"})
+    before = read_config()
+
+    result = run("configure", input="\n" * 5)
+
+    assert result.exit_code == 0, result.output
+    assert "hunter2" not in result.output
+    assert read_config() == before
+
+
+def test_changing_the_start_date_syncs_again_from_there(run, write_config, read_config):
+    write_config(account_last_sync={YNAB_A: "2026-02-01"})
+
+    run("configure", input="\n" * 4 + "2025-12-01\n")
+
+    assert read_config()["account_last_sync"] == {}
