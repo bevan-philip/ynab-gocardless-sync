@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, UTC
 from .logging_config import configure_logging
 from .config import load_config, save_config
 from .sync import sync_transactions
-from .api import GoCardlessClient
+from .gocardless import GoCardlessClient
 
 @click.group()
 @click.option('--verbose', '-v', count=True, help='Increase verbosity (can be used multiple times)')

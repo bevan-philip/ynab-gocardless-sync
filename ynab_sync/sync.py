@@ -1,29 +1,13 @@
-import asyncio
-from datetime import datetime
-from typing import List, Dict, Any
+"""Copies transactions from each mapped bank account into YNAB."""
 
-from .config import load_config, update_last_sync, save_config
-from .api import YNABClient, GoCardlessClient
+from typing import Dict
+
 import click
 
-def prepare_ynab_transactions(
-    bank_transactions: Dict[str, List[Dict[str, Any]]],
-    account_id: str
-) -> List[Dict[str, Any]]:
-    """Convert bank transactions to YNAB format."""
-    ynab_transactions = []
-    
-    # Process booked transactions
-    for txn in bank_transactions.get("transactions", {}).get("booked", []):
-        # Convert amount from string to float and handle negative amounts
-        ynab_transactions.append({
-            "account_id": account_id,
-            "date": txn["bookingDate"],  # Already in YYYY-MM-DD format
-            "amount": int(float(txn["transactionAmount"]["amount"]) * 1000),  # Convert to milliunits
-            "payee_name": txn.get("debtorName", txn.get("remittanceInformationUnstructured", "Unknown")),
-        })
-    
-    return ynab_transactions
+from .config import load_config, update_last_sync
+from .gocardless import GoCardlessClient
+from .transactions import prepare_ynab_transactions
+from .ynab import YNABClient
 
 async def sync_transactions() -> Dict[str, int]:
     """Sync transactions from GoCardless to YNAB."""
@@ -80,4 +64,4 @@ async def sync_transactions() -> Dict[str, int]:
     
     return {
         "added": total_added
-    } 
+    }
