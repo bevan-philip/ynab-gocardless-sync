@@ -7,6 +7,7 @@ from typing import Any, Self
 from .gocardless_api import AuthenticatedClient, Client
 from .gocardless_api.api.accounts import (
     retrieve_account_balances,
+    retrieve_account_details,
     retrieve_account_metadata,
     retrieve_account_transactions,
 )
@@ -16,6 +17,7 @@ from .gocardless_api.api.token import obtain_new_accessrefresh_token_pair
 from .gocardless_api.models import (
     Account,
     BalanceSchema,
+    DetailSchema,
     Integration,
     JWTObtainPairRequest,
     Requisition,
@@ -58,6 +60,10 @@ class GoCardlessClient:
     def get_account(self, account_id: str) -> Account:
         """Get an account's GoCardless record, such as its IBAN and status."""
         return self._call(retrieve_account_metadata, account_id)
+
+    def get_account_details(self, account_id: str) -> DetailSchema:
+        """Get what the bank says about an account, such as its name and currency."""
+        return self._call(retrieve_account_details, account_id).account
 
     def get_account_balances(self, account_id: str) -> list[BalanceSchema]:
         """Get an account's balances."""

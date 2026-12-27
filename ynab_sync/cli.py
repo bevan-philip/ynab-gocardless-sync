@@ -1,14 +1,15 @@
 import click
 import logging
 from datetime import date
+from uuid import UUID
 from typing import Optional, Dict, Any
 
 from .logging_config import configure_logging
 from .config import load_config, save_config
-from .sync import sync_transactions
+from .sync import UNMAPPED, sync_transactions
 from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
-from .gocardless_api.models import StatusEnum
+from .gocardless_api.models import DetailSchema, StatusEnum
 
 @click.group()
 @click.option('--verbose', '-v', count=True, help='Increase verbosity (can be used multiple times)')
@@ -176,82 +177,68 @@ def _has_live_connection(client, config):
 def map_accounts():
     """Configure mappings between bank accounts and YNAB accounts."""
     config = load_config()
-    if not config.get("gocardless", {}).get("requisition_id"):
-        click.echo("No bank connection found. Please run 'ynab-sync add-connection' first.")
-        return
+    requisition_id = config["gocardless"].get("requisition_id")
+    if not requisition_id:
+        raise SyncError("No bank connection found. Please run 'ynab-sync add-connection' first.")
 
-    client = GoCardlessClient(
-        secret_id=config["gocardless"]["secret_id"],
-        secret_key=config["gocardless"]["secret_key"]
-    )
-    
-    try:
-        # Get bank accounts
-        requisition = client.get_requisition(config["gocardless"]["requisition_id"])
+    old_mappings = config.get("account_mappings") or {}
+    mappings = {}  # Only the accounts of the current connection
+    with _gocardless_client(config) as client:
+        requisition = client.get_requisition(requisition_id)
         if not requisition.accounts:
-            click.echo("No bank accounts found. Please complete authentication first by running 'ynab-sync add-connection'.")
-            return
-
-        # Get account details
-        bank_accounts = []
-        for account_id in map(str, requisition.accounts):
-            account_details = client.get_account(account_id)
-            balances = client.get_account_balances(account_id)
-            
-            # Get the most recent balance
-            current_balance = None
-            if balances:
-                # Sort by reference date and get the most recent
-                latest_balance = sorted(
-                    balances,
-                    key=lambda x: x.reference_date or "",
-                    reverse=True
-                )[0]
-                current_balance = latest_balance.balance_amount
-            
-            bank_accounts.append({
-                "id": account_id,
-                "name": account_details.owner_name or "Unknown Account",
-                "iban": account_details.iban or "No IBAN",
-                "currency": "Unknown",
-                "status": account_details.status or "Unknown",
-                "balance": current_balance
-            })
-
-        # Initialize or get existing mappings
-        account_mappings = config.get("account_mappings", {})
-        
-        click.echo("\n=== Account Mapping Configuration ===")
-        for bank_account in bank_accounts:
-            click.echo(f"\nBank Account:")
-            click.echo(f"  Name: {bank_account['name']}")
-            click.echo(f"  IBAN: {bank_account['iban']}")
-            click.echo(f"  Currency: {bank_account['currency']}")
-            click.echo(f"  Status: {bank_account['status']}")
-            if bank_account['balance']:
-                click.echo(f"  Balance: {bank_account['balance'].amount} {bank_account['balance'].currency}")
-            ynab_account_id = click.prompt(
-                "Enter YNAB Account ID for this bank account (use unmapped if you want to ignore this account)",
-                type=str,
-                default="unmapped"
+            raise SyncError(
+                "No bank accounts found. Please complete authentication by visiting "
+                f"{requisition.link}, or run 'ynab-sync add-connection' to start again."
             )
-            if ynab_account_id:
-                account_mappings[bank_account["id"]] = ynab_account_id
 
-        config["account_mappings"] = account_mappings
-        
-        # Mark accounts as validated since we just mapped them
-        config["accounts_validated"] = True
-        
-        save_config(config)
-        click.echo("\nAccount mappings saved successfully!")
-        click.echo("You can now run 'ynab-sync sync' to sync transactions.")
+        click.echo("\n=== Account Mapping Configuration ===")
+        for account_id in map(str, requisition.accounts):
+            click.echo("\nBank Account:")
+            for label, value in _describe_account(client, account_id):
+                click.echo(f"  {label}: {value}")
+            mappings[account_id] = click.prompt(
+                "Enter YNAB Account ID for this bank account (use unmapped if you want to ignore this account)",
+                default=old_mappings.get(account_id, UNMAPPED),
+                value_proc=lambda value: _parse_mapping(value, taken=mappings.values()),
+            )
 
-    except SyncError:
-        raise
-    except Exception as e:
-        click.echo(f"Error configuring account mappings: {str(e)}", err=True)
-        raise click.Abort()
+    config["account_mappings"] = mappings
+    save_config(config)
+    click.echo("\nAccount mappings saved successfully!")
+    click.echo("You can now run 'ynab-sync sync' to sync transactions.")
+
+def _describe_account(client, account_id):
+    """What helps the user to recognise an account, as (label, value) pairs."""
+    account = client.get_account(account_id)
+    # Banks allow only a few of these requests a day, and mapping works without
+    details = _optional(client.get_account_details, account_id) or DetailSchema()
+    balances = _optional(client.get_account_balances, account_id) or []
+
+    names = details.display_name, details.name, account.name, details.owner_name, account.owner_name
+    yield "Name", next(filter(None, names), "Unknown Account")
+    yield "Account Number", account.iban or details.scan or account.bban or "Unknown"
+    yield "Currency", details.currency or "Unknown"
+    yield "Status", account.status or "Unknown"
+    if balances:
+        latest = max(balances, key=lambda b: b.reference_date or "").balance_amount
+        yield "Balance", f"{latest.amount} {latest.currency}"
+
+def _optional(request, account_id):
+    try:
+        return request(account_id)
+    except ApiError:
+        return None
+
+def _parse_mapping(value, taken):
+    if value.lower() == UNMAPPED:
+        return UNMAPPED
+    try:
+        value = str(UUID(value))
+    except ValueError:
+        raise click.BadParameter("A YNAB Account ID looks like 01234567-89ab-cdef-0123-456789abcdef")
+    if value in taken:
+        raise click.BadParameter("Another bank account is already mapped to that YNAB account")
+    return value
 
 @cli.command()
 def sync():

@@ -2,7 +2,15 @@ import httpx2
 import pytest
 from click.testing import CliRunner
 
-from tests.conftest import BANK_A, BANK_B, NEW_REQUISITION, REQUISITION, YNAB_A, gocardless_error
+from tests.conftest import (
+    BANK_A,
+    BANK_B,
+    BANK_NEW,
+    NEW_REQUISITION,
+    REQUISITION,
+    YNAB_A,
+    gocardless_error,
+)
 from ynab_sync import cli
 
 
@@ -132,3 +140,47 @@ def test_aborting_a_new_connection_keeps_the_old_one(run, write_config, read_con
 
     assert run("add-connection", input="y\n").exit_code == 1
     assert read_config() == before
+
+
+def test_map_accounts_describes_accounts_and_keeps_mappings_on_enter(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.accounts = {BANK_A: []}
+    gocardless.link(REQUISITION, [BANK_A])
+
+    result = run("map-accounts", input="\n")
+
+    assert "Name: Current account" in result.output and "Balance: 12.34 GBP" in result.output
+    assert read_config()["account_mappings"] == {BANK_A: YNAB_A}
+
+
+def test_map_accounts_drops_accounts_of_the_previous_connection(run, write_config, read_config, gocardless):
+    write_config(gocardless={"requisition_id": NEW_REQUISITION})
+    gocardless.accounts = {BANK_NEW: []}
+    gocardless.link(NEW_REQUISITION, [BANK_NEW])
+
+    run("map-accounts", input=f"{YNAB_A}\n")
+
+    assert read_config()["account_mappings"] == {BANK_NEW: YNAB_A}
+
+
+def test_map_accounts_rejects_unusable_ids(run, write_config, read_config, gocardless):
+    write_config(account_mappings=None)
+    gocardless.accounts = {BANK_A: [], BANK_B: []}
+    gocardless.link(REQUISITION, [BANK_A, BANK_B])
+
+    result = run("map-accounts", input=f"Current\n{YNAB_A}\n{YNAB_A}\nunmapped\n")
+
+    assert "looks like" in result.output and "already mapped" in result.output
+    assert read_config()["account_mappings"] == {BANK_A: YNAB_A, BANK_B: "unmapped"}
+
+
+def test_map_accounts_works_when_the_bank_limits_details(run, write_config, gocardless):
+    write_config()
+    gocardless.accounts = {BANK_A: []}
+    gocardless.link(REQUISITION, [BANK_A])
+    limit = gocardless_error(429, "Rate limit exceeded", "Try again in 60 seconds")
+    gocardless.errors = {f"accounts/{BANK_A}/details": limit, f"accounts/{BANK_A}/balances": limit}
+
+    result = run("map-accounts", input="\n")
+
+    assert result.exit_code == 0 and "Name: Sam" in result.output
