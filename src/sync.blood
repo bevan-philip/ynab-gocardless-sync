@@ -1,0 +1,30 @@
+/// Copies transactions from each mapped bank account into YNAB.
+namespace ynab_sync
+
+/// How the user hears about what a job is doing.
+pub shareable service Progress {
+    /// Shows what is happening now.
+    fn step(text: str)
+    /// Tells the user something that they should check.
+    fn notice(text: str)
+}
+
+@derive(Eq, Show)
+pub struct SyncResult {
+    pub added: u64 = 0
+    pub duplicates: u64 = 0
+    pub updated: u64 = 0
+    pub deleted: u64 = 0
+    /// What went wrong, by account. The other accounts were synced.
+    pub failures: Vec<str> = []
+    /// Whether the bank has to be connected again. If so, the remaining accounts were not tried.
+    pub access_expired: bool = false
+}
+
+/// Syncs every mapped account, saving progress after each one.
+///
+/// An account that fails does not stop the others. Expired bank access does, because it affects
+/// all accounts and GoCardless suspends those that keep failing.
+pub fn sync_all(config: Config) -> SyncResult needs { Api, Progress, sql.Db, std.sys.Clock } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}

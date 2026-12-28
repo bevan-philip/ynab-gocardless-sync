@@ -1,0 +1,92 @@
+/// The parts of the GoCardless Bank Account Data API this app uses.
+namespace ynab_sync
+
+/// GoCardless, signed in.
+pub struct Bank {
+    priv token: str
+}
+
+/// A bank that GoCardless can connect to.
+@derive(std.Json, Eq, Show)
+pub struct Institution {
+    pub id: str
+    pub name: str
+    pub bic: str = ""
+    @std.Json(rename: "transaction_total_days") pub history_days: str = ""
+}
+
+/// The user's permission to read their accounts at one bank.
+@derive(Eq, Show)
+pub struct Connection {
+    pub id: str
+    pub status: Connection.Status
+    /// Where the user gives the permission.
+    pub link: str
+    pub accounts: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Connection.Status { Linked, Incomplete, Expired, Rejected, Suspended }
+
+/// Why the connection cannot be used, to follow "Your bank connection", or `None` if it can.
+pub fn Connection.Status.problem(s: Connection.Status) -> Option<str> {
+    .None
+}
+
+/// What helps the user to recognise a bank account. Unknown parts are empty.
+@derive(Eq, Show)
+pub struct BankAccount {
+    pub id: str
+    pub name: str
+    pub number: str = ""
+    pub balance: str = ""
+}
+
+/// A booked transaction, with the parts of it that this app reads. Banks may leave out nearly all.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Booked {
+    pub transaction_id: Option<str>
+    pub booking_date: Option<str>
+    pub booking_date_time: Option<str>
+    pub value_date: Option<str>
+    pub value_date_time: Option<str>
+    pub transaction_amount: Money
+    pub creditor_name: Option<str>
+    pub debtor_name: Option<str>
+    pub remittance_information_unstructured: Option<str>
+    pub remittance_information_unstructured_array: Option<Vec<str>>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Money {
+    pub amount: str
+    pub currency: str
+}
+
+pub fn Bank.sign_in(credentials: BankCredentials) -> Bank needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// The banks available in a country, given by its two-letter code.
+pub fn Bank.institutions(b: Bank, country: str) -> Vec<Institution> needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Starts connecting to a bank. The user completes it by visiting the link.
+pub fn Bank.connect(b: Bank, institution_id: str) -> Connection needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+pub fn Bank.connection(b: Bank, id: str) -> Connection needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+pub fn Bank.describe(b: Bank, account_id: str) -> BankAccount needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// An account's booked transactions, from a date onwards.
+pub fn Bank.booked(b: Bank, account_id: str, since: std.time.Date) -> Vec<Booked> needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}

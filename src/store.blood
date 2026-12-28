@@ -1,0 +1,41 @@
+/// Remembers what was imported and when, between syncs, in a SQLite database.
+///
+/// Everything is kept by YNAB account, because bank account IDs can change on reconnecting.
+namespace ynab_sync
+
+pub fn store_path(dir: str) -> str { std.path.join(dir, "transactions.db") }
+
+/// Creates the database if there is none, readable only by the user. SQLite would let others read it.
+pub fn create_store(dir: str) needs { std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Gets an open database ready for use, bringing it up to date in one transaction.
+pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Does not say which statement failed: its values are the user's transactions.
+priv fn store_error(e: sql.Error) -> SyncError {
+    SyncError.new("Could not use transactions.db")
+}
+
+/// Gets everything imported into an account, oldest import first.
+pub fn load_imported(ynab_account_id: str) -> Vec<Imported> needs { sql.Db } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Adds or updates an account's transactions, all or none of them.
+pub fn save_imported(ynab_account_id: str, imported: Vec<Imported>) needs { sql.Db } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Gets when an account was last synced, or `None` if that was never, or with another start date.
+pub fn last_sync(ynab_account_id: str, start_date: std.time.Date) -> Option<std.time.Date> needs { sql.Db } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Remembers that an account was synced on a day.
+pub fn record_sync(ynab_account_id: str, start_date: std.time.Date, day: std.time.Date) needs { sql.Db } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}

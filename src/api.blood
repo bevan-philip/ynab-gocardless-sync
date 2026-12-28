@@ -1,0 +1,56 @@
+/// What the two APIs have in common: sending a request, and reading the answer or the error.
+namespace ynab_sync
+
+@derive(Copy, Eq, Show)
+pub enum Service { GoCardless, Ynab }
+
+pub fn Service.name(s: Service) -> str {
+    match s {
+        .GoCardless => "GoCardless",
+        .Ynab => "YNAB",
+    }
+}
+
+pub fn Service.base_url(s: Service) -> str {
+    match s {
+        .GoCardless => "https://bankaccountdata.gocardless.com/api/v2",
+        .Ynab => "https://api.ynab.com/v1",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Get, Post, Patch, Delete }
+
+/// A request to an API. `path` starts with a slash, and may have a query.
+pub struct ApiRequest {
+    pub service: Service
+    pub verb: Verb
+    pub path: str
+    pub token: str
+    /// JSON, or empty for none.
+    pub body: str = ""
+}
+
+/// Whatever the server answered, whether that is what was asked for or not.
+pub struct ApiAnswer {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+/// Everything that leaves this computer goes through here, so tests can stand in for both APIs.
+pub shareable service Api {
+    /// Fails only if there was no answer.
+    fn send(request: ApiRequest) -> ApiAnswer fails { SyncError }
+}
+
+/// Sends a request, and reads the answer as a `T`.
+pub fn call<T: std.Json>(request: ApiRequest) -> T needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Sends requests over the network.
+pub layer Api.Live: Api needs { http.Client } {
+    fn send(request: ApiRequest) -> ApiAnswer fails { SyncError } {
+        fail SyncError.new("Not implemented yet")
+    }
+}

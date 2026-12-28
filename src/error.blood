@@ -1,0 +1,29 @@
+/// Failures that are shown to the user.
+namespace ynab_sync
+
+/// Something the user can act on. Its message is shown as it is, so it never holds credentials.
+@derive(Eq, Show)
+pub struct SyncError {
+    pub message: str
+    pub fault: Option<ApiFault> = .None
+}
+
+/// The error status an API answered with.
+@derive(Eq, Show)
+pub struct ApiFault {
+    pub service: Service
+    pub status: u16
+    pub kind: Option<str>
+}
+
+pub fn SyncError.new(message: str) -> SyncError {
+    SyncError { message: message.clone() }
+}
+
+/// Whether the user has to give access to the bank again.
+///
+/// GoCardless also answers 401 if a single account was closed, which does not affect the others.
+pub fn SyncError.access_expired(e: SyncError) -> bool {
+    let .Some(fault) = e.fault else { return false }
+    fault.service == .GoCardless && fault.status == 401 && fault.kind != .Some("AccountInactiveError")
+}

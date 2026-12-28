@@ -1,0 +1,15 @@
+/// Draws the window.
+namespace ynab_sync
+
+const THEME: ui.tokens.Theme = .Dark
+
+pub fn App.draw(a: App, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { pad: ui.Insets.all(20.0), bg: .Some(ui.Theme.dark().bg) })
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: page }) { mut v =>
+        let active: u64 = 0
+        for i in 0..TABS.len() { if TABS[i] == a.tab { active = i } }
+        ui.kit.tabs(mut v, "tabs", ["Sync", "Bank", "Accounts", "Settings"], active, .Underline, THEME, { i => Msg.Go(TABS[i]) })
+        if a.error != "" { ui.kit.callout(mut v, "error", .Danger, "", a.error, THEME) }
+        if a.tab == .Sync { ui.kit.button(mut v, "now", "Sync now", ui.kit.ButtonStyle { kind: .Primary, disabled: a.busy }, THEME, Msg.SyncNow) }
+    }
+}

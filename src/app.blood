@@ -1,0 +1,103 @@
+/// What the window shows, and how that changes. Drawing it is in `window.blood`.
+namespace ynab_sync
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Sync, Bank, Accounts, Settings }
+
+const TABS: [Tab; 4] = [.Sync, .Bank, .Accounts, .Settings]
+
+@derive(Copy, Eq, Show)
+pub enum Field { YnabKey, SecretId, SecretKey, StartDate, Country, BankFilter }
+
+/// A list that can be open. At most one is.
+@derive(Copy, Eq, Show)
+pub enum Picker { Plan, Account(u64) }
+
+@derive(Eq)
+pub struct App {
+    pub tab: Tab = .Sync
+    /// As last loaded or saved. `None` until then.
+    pub config: Option<Config> = .None
+    /// Whether a job is being done. There is only ever one.
+    pub busy: bool = false
+    /// What the job is doing.
+    pub step: str = ""
+    pub error: str = ""
+    /// Good news to show until the next job.
+    pub done: str = ""
+    pub open_picker: Option<Picker> = .None
+
+    // Sync
+    pub result: Option<SyncResult> = .None
+    pub notices: Vec<str> = []
+
+    // Bank
+    pub country: str = "gb"
+    pub banks: Vec<Institution> = []
+    pub bank_filter: str = ""
+    pub connection: Option<Connection> = .None
+    /// The bank to connect to if the user agrees to replace the present connection.
+    pub replacing_with: Option<str> = .None
+
+    // Accounts
+    pub choices: Option<AccountChoices> = .None
+
+    // Settings
+    pub form: Settings = Settings {}
+    pub plans: Vec<Named> = []
+}
+
+@derive(Eq)
+pub enum Msg {
+    /// Something may have come from the worker.
+    Poll
+    Go(Tab)
+    DismissError
+    Edit { field: Field, text: str }
+    Toggle(Picker)
+    Pick { picker: Picker, option: u64 }
+    Retry
+    SyncNow
+    FindBanks
+    CheckConnection
+    /// By the bank's ID.
+    ConnectTo(str)
+    ReplaceConnection
+    KeepConnection
+    OpenLink
+    LoadAccounts
+    SaveAccounts
+    FindPlans
+    SaveSettings
+}
+
+/// The app as it opens, and the job that fills it in.
+pub fn App.start() -> (App, Job) {
+    (App { busy: true, step: "Loading your settings" }, .LoadConfig)
+}
+
+/// Reacts to the user. Returns the job to do, if there is one.
+pub fn App.on(mut a: App, msg: Msg) -> Option<Job> {
+    match msg {
+        .Go(tab) => {
+            a.tab = tab
+            .None
+        }
+        .SyncNow => {
+            if a.busy { return .None }
+            a.busy = true
+            .Some(.Sync)
+        }
+        _ => .None,
+    }
+}
+
+/// Takes in what came from the worker.
+pub fn App.receive(mut a: App, move outcome: Outcome) {
+    match move outcome {
+        .Loaded(config) => a.config = .Some(move config)
+        .Failed(message) => a.error = move message
+        _ => return,
+    }
+    a.busy = false
+}

@@ -1,0 +1,71 @@
+/// What the user does before the first sync: settings, connecting a bank, and choosing where its
+/// accounts go. Each action loads the configuration file and saves it again, so that the file is
+/// always what counts.
+namespace ynab_sync
+
+/// What the user can set by hand.
+@derive(Eq)
+pub struct Settings {
+    pub ynab_key: str = ""
+    pub plan_id: str = ""
+    pub secret_id: str = ""
+    pub secret_key: str = ""
+    /// As typed.
+    pub start_date: str = ""
+}
+
+pub fn Config.settings(c: Config) -> Settings {
+    Settings {
+        ynab_key: c.ynab_key.clone(),
+        plan_id: c.plan_id.clone(),
+        secret_id: c.secret_id.clone(),
+        secret_key: c.secret_key.clone(),
+        start_date: "${c.start_date}",
+    }
+}
+
+pub fn save_settings(dir: str, settings: Settings) -> Config needs { std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// The banks of a country, sorted by name.
+pub fn find_banks(dir: str, country: str) -> Vec<Institution> needs { Api, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Asks GoCardless about the bank connection. Returns `None` if there is none any more.
+pub fn check_connection(dir: str) -> Option<Connection> needs { Api, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+@derive(Eq, Show)
+pub enum Connecting {
+    Started { connection: Connection }
+    /// The present connection works, and the user has not agreed to replace it.
+    WouldReplace { institution_id: str }
+}
+
+/// Starts connecting to a bank. The user completes it by visiting the connection's link.
+pub fn connect_bank(dir: str, institution_id: str, replace: bool) -> Connecting needs { Api, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// What the user needs to choose where their bank accounts go.
+@derive(Eq, Show)
+pub struct AccountChoices {
+    /// The connection the bank accounts belong to.
+    pub connection_id: str
+    pub bank_accounts: Vec<BankAccount>
+    pub ynab_accounts: Vec<Named>
+    /// The current choice for each bank account, in the same order.
+    pub targets: Vec<str>
+}
+
+pub fn load_choices(dir: str) -> AccountChoices needs { Api, Progress, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Saves where the accounts of a connection go. Accounts of earlier connections are forgotten.
+pub fn save_choices(dir: str, choices: AccountChoices) -> Config needs { std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}

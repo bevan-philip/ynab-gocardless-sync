@@ -1,0 +1,94 @@
+/// Does the slow work away from the window, one job at a time.
+namespace ynab_sync
+
+/// Something the user asked for.
+pub enum Job {
+    LoadConfig
+    SaveSettings(Settings)
+    /// With a key that may not be saved yet.
+    FindPlans { ynab_key: str }
+    FindBanks { country: str }
+    CheckConnection
+    Connect { institution_id: str, replace: bool }
+    OpenLink { url: str }
+    LoadChoices
+    SaveChoices(AccountChoices)
+    Sync
+}
+
+/// What came of a job. `Step` and `Notice` can come before the others, which end it.
+pub enum Outcome {
+    Step(str)
+    Notice(str)
+    Failed(str)
+    Loaded(Config)
+    SettingsSaved(Config)
+    Plans(Vec<Named>)
+    Banks(Vec<Institution>)
+    Checked(Option<Connection>)
+    Connected(Connecting)
+    LinkOpened
+    Choices(AccountChoices)
+    ChoicesSaved(Config)
+    Synced(SyncResult)
+}
+
+/// Passes progress on to the window.
+pub layer Progress.ToWindow(outcomes: std.sync.Channel<Outcome>): Progress {
+    fn step(text: str) { let _ = outcomes.try_send(.Step(text.clone())) }
+    fn notice(text: str) { let _ = outcomes.try_send(.Notice(text.clone())) }
+}
+
+/// Does jobs until the window is closed. `dir` is where the files are kept.
+pub fn work(dir: str, jobs: std.sync.Channel<Job>, outcomes: std.sync.Channel<Outcome>)
+    needs { Api, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    while (try jobs.recv()).ok() is .Some(job) {
+        let outcome = provide { Progress.ToWindow(outcomes) } {
+            match try perform(dir, job) {
+                .Ok(done) => move done,
+                .Err(e) => Outcome.Failed(e.message.clone()),
+            }
+        }
+        let _ = outcomes.try_send(move outcome)
+    }
+}
+
+pub fn perform(dir: str, move job: Job) -> Outcome
+    needs { Api, Progress, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { SyncError }
+{
+    match move job {
+        .LoadConfig => .Loaded(load_config(dir)?),
+        .SaveSettings(settings) => .SettingsSaved(save_settings(dir, settings)?),
+        .FindPlans { ynab_key } => .Plans(find_plans(ynab_key)?),
+        .FindBanks { country } => .Banks(find_banks(dir, country)?),
+        .CheckConnection => .Checked(check_connection(dir)?),
+        .Connect { institution_id, replace } => .Connected(connect_bank(dir, institution_id, replace)?),
+        .OpenLink { url } => {
+            open_link(url)?
+            .LinkOpened
+        }
+        .LoadChoices => .Choices(load_choices(dir)?),
+        .SaveChoices(choices) => .ChoicesSaved(save_choices(dir, choices)?),
+        .Sync => .Synced(sync_stored(dir)?),
+    }
+}
+
+priv fn sync_stored(dir: str) -> SyncResult needs { Api, Progress, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    let config = load_config(dir)?
+    create_store(dir)?
+    try {
+        provide { sql.sqlite.Open(store_path(dir), .{}) } {
+            prepare_store()?
+            sync_all(config)?
+        }
+    } catch {
+        SyncError { message, fault } => fail SyncError { message, fault },
+        e => fail store_error(e),
+    }
+}
+
+/// Opens a page in the user's browser, without waiting for the browser to close.
+priv fn open_link(url: str) needs { std.sys.Process } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}

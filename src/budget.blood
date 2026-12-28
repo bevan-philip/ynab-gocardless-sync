@@ -1,0 +1,81 @@
+/// The parts of the YNAB API this app uses.
+namespace ynab_sync
+
+/// A YNAB plan, and the key to it.
+pub struct Budget {
+    pub key: str
+    pub plan_id: str
+}
+
+/// Something in YNAB that the user chooses by name: a plan or an account.
+@derive(std.Json, Eq, Show)
+pub struct Named {
+    pub id: str
+    pub name: str
+}
+
+/// A transaction to add.
+@derive(std.Json, Eq, Show)
+pub struct NewTransaction {
+    pub account_id: str
+    pub date: str
+    pub amount: i64
+    pub payee_name: str
+    pub cleared: str = "cleared"
+    pub import_id: str
+}
+
+/// What YNAB has for something that was imported.
+@derive(Eq, Show)
+pub struct Existing {
+    pub id: str
+    pub approved: bool
+    /// YNAB ignores a new date or amount for these.
+    pub split: bool
+    /// Reconciled or a transfer: changing it would upset something else in YNAB.
+    pub locked: bool
+}
+
+/// A change to a transaction. `None` leaves that part as it is.
+@derive(std.Json, Eq, Show)
+pub struct Update {
+    pub id: str
+    @std.Json(omit_empty: true) pub date: Option<str>
+    @std.Json(omit_empty: true) pub amount: Option<i64>
+    /// The current value: the API can be read as saying that leaving this out clears it.
+    pub approved: bool
+}
+
+/// The plans that a key gives access to.
+pub fn find_plans(key: str) -> Vec<Named> needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// The accounts that transactions can be added to.
+pub fn Budget.accounts(b: Budget) -> Vec<Named> needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// The plan's ISO currency code, or `None` if YNAB does not have one.
+pub fn Budget.currency(b: Budget) -> Option<str> needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Adds transactions, skipping any whose import ID the account already has. Returns how many were added.
+pub fn Budget.add(b: Budget, transactions: Vec<NewTransaction>) -> u64 needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// An account's imported transactions, by import ID.
+pub fn Budget.imported(b: Budget, account_id: str, since: std.time.Date) -> Map<str, Existing> needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Changes the date or amount of transactions, and nothing else about them.
+pub fn Budget.update(b: Budget, updates: Vec<Update>) needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+pub fn Budget.delete(b: Budget, transaction_id: str) needs { Api } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}

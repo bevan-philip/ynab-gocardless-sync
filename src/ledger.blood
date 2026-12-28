@@ -1,0 +1,67 @@
+/// Works out how YNAB has to change to agree with the bank again. Nothing here talks to anyone.
+namespace ynab_sync
+
+/// Where an imported transaction is in its life. It only ever moves down this list.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// In YNAB because the bank lists it.
+    Live
+    /// Replaced by another import, but still to be deleted from YNAB.
+    Superseded
+    /// Kept, so that its import ID is not used again.
+    Removed
+}
+
+/// A transaction this app added to YNAB, as the bank last described it.
+///
+/// The import ID has the form `YNAB:[milliunits]:[date]:[occurrence]`. YNAB's own file and direct
+/// imports use the same format, so those do not duplicate ours.
+@derive(Eq, Show)
+pub struct Imported {
+    pub import_id: str
+    pub seen: BankTransaction
+    /// The bank account that last listed it.
+    pub bank_account_id: str
+    pub state: State = .Live
+}
+
+/// Takes over how the bank describes it now.
+pub fn Imported.update(mut i: Imported, now: BankTransaction, bank_account_id: str) requires i.state is .Live {}
+
+/// Records that another import has taken its place in YNAB.
+pub fn Imported.supersede(mut i: Imported) requires i.state is .Live {}
+
+/// Records that it is no longer in YNAB.
+pub fn Imported.remove(mut i: Imported) requires !(i.state is .Removed) {}
+
+/// How the bank's list differs from what was imported. Transactions that were imported are given
+/// by their index.
+@derive(Eq, Show)
+pub struct Changes {
+    pub new: Vec<Imported> = []
+    pub withdrawn: Vec<u64> = []
+    pub changed: Vec<Change> = []
+}
+
+/// An imported transaction that now has another date or amount.
+@derive(Eq, Show)
+pub struct Change {
+    pub known: u64
+    pub now: BankTransaction
+}
+
+/// Compares what was imported with what the bank lists from a date onwards.
+///
+/// The bank's ID decides which transactions are the same. Where it is missing or repeated, the
+/// date, amount and payee do.
+///
+/// Updates the imported transactions to how the bank describes them now, except the changed ones,
+/// which depend on what YNAB allows. The new ones are returned, not added.
+pub fn reconcile(mut imported: Vec<Imported>, booked: Vec<BankTransaction>, bank_account_id: str, since: std.time.Date) -> Changes {
+    Changes {}
+}
+
+/// Gives each new transaction the next import ID that was never used.
+pub fn number(booked: Vec<BankTransaction>, imported: Vec<Imported>, bank_account_id: str) -> Vec<Imported> {
+    []
+}

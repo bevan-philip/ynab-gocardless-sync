@@ -1,0 +1,27 @@
+/// Dates, as this app uses them.
+namespace ynab_sync
+
+/// Today, where the user is.
+pub fn today() -> std.time.Date needs { std.sys.Clock } fails { SyncError } {
+    try {
+        std.time.local(std.sys.Clock.wall())?.date
+    } catch {
+        std.sys.IoError { .. } => fail SyncError.new("Could not find out today's date"),
+    }
+}
+
+pub fn days_before(date: std.time.Date, days: i64) -> std.time.Date {
+    std.time.add_days_checked(date, -days) ?? date
+}
+
+/// The date that a text like `2026-01-02` or `2026-01-02T10:00:00Z` starts with.
+pub fn date_prefix(text: str) -> Option<std.time.Date> {
+    if text.len() < 10 || !text.is_char_boundary(10) { return .None }
+    let .Some(date) = (try std.time.parse_date(text[0..10])).ok() else { return .None }
+    if date.year < 1 { .None } else { .Some(date) }
+}
+
+/// The date that a text like `2026-01-02` is.
+pub fn whole_date(text: str) -> Option<std.time.Date> {
+    if text.len() == 10 { date_prefix(text) } else { .None }
+}

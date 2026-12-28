@@ -1,0 +1,23 @@
+/// Reads what the bank says about its transactions.
+namespace ynab_sync
+
+/// A booked transaction, in the terms that YNAB uses.
+@derive(Eq, Show)
+pub struct BankTransaction {
+    pub date: std.time.Date
+    /// Milliunits; negative for money going out.
+    pub amount: i64
+    pub payee: str
+    /// Some banks omit or repeat it. GoCardless's own internalTransactionId is no substitute,
+    /// because it can change for all of a bank's accounts at once.
+    pub bank_id: Option<str>
+}
+
+/// Converts an account's booked transactions, leaving out those that YNAB cannot take yet.
+///
+/// Fails if one is not in the plan's currency, because a YNAB plan has only one and would take
+/// the number at face value. Also if its date or amount makes no sense: left out, it would seem
+/// to be withdrawn.
+pub fn read_statement(booked: Vec<Booked>, currency: Option<str>, today: std.time.Date) -> Vec<BankTransaction> fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}

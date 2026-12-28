@@ -1,0 +1,89 @@
+/// The user's settings and credentials, kept in one TOML file.
+namespace ynab_sync
+
+/// What both the settings and the store live in. Only the user can read it.
+pub const PRIVATE_DIR_MODE: u32 = 0o700
+pub const PRIVATE_FILE_MODE: u32 = 0o600
+
+/// The value in the account mappings for a bank account that is not synced.
+pub const UNMAPPED: str = "unmapped"
+
+/// Settings are empty until the user has made them.
+@derive(Eq)
+pub struct Config {
+    pub start_date: std.time.Date
+    pub ynab_key: str = ""
+    pub plan_id: str = ""
+    pub secret_id: str = ""
+    pub secret_key: str = ""
+    pub institution_id: str = ""
+    /// The bank connection.
+    pub connection_id: str = ""
+    /// The connection that the mappings are for.
+    pub mapped_connection_id: str = ""
+    pub mappings: Vec<Mapping> = []
+}
+
+/// Where a bank account's transactions go.
+@derive(Eq, Show)
+pub struct Mapping {
+    pub bank_account_id: str
+    /// Or `UNMAPPED`.
+    pub ynab_account_id: str
+    /// What to call the bank account. Empty if the mapping was made before names were kept.
+    pub name: str = ""
+}
+
+pub fn Mapping.is_synced(m: Mapping) -> bool {
+    m.ynab_account_id != UNMAPPED
+}
+
+/// What to call the bank account in messages.
+pub fn Mapping.label(m: Mapping) -> str {
+    if m.name != "" { m.name.clone() } else { m.bank_account_id.clone() }
+}
+
+pub struct BankCredentials {
+    pub secret_id: str
+    pub secret_key: str
+}
+
+pub fn Config.bank_credentials(c: Config) -> BankCredentials fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+pub fn Config.budget(c: Config) -> Budget fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// The ID of the bank connection.
+pub fn Config.connection(c: Config) -> str fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// The mappings of the accounts to sync, if they are for the current bank connection.
+pub fn Config.synced(c: Config) -> Vec<Mapping> fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// The YNAB account that more than one bank account goes to, if there is one.
+pub fn shared_target(mappings: Vec<Mapping>) -> Option<str> {
+    .None
+}
+
+pub fn config_path(dir: str) -> str { std.path.join(dir, "config.toml") }
+
+/// Loads the configuration, filling in whatever is missing.
+pub fn load_config(dir: str) -> Config needs { std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    Config { start_date: days_before(today()?, 7) }
+}
+
+/// Replaces the configuration file in one step, readable only by the user. Keeps the comments in it.
+pub fn save_config(dir: str, config: Config) needs { std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
+
+/// Ensures that the directory exists. It is created so that only the user can enter it.
+pub fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { SyncError } {
+    fail SyncError.new("Not implemented yet")
+}
