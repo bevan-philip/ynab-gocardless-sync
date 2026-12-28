@@ -1,0 +1,22 @@
+/// Syncs without a window, for cron or a systemd timer.
+namespace ynab_sync
+
+/// Writes what the user should check, but not what is happening: cron sends mail for any output.
+pub layer Progress.ToStderr: Progress needs { std.sys.Stdio } {
+    fn step(_text: str) {}
+    fn notice(text: str) { std.sys.Stdio.eprintln(text) }
+}
+
+/// Returns the exit code: 0 only if every account was synced.
+pub fn sync_command(dir: str) -> u8 needs { Api, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let result = provide { Progress.ToStderr } { match try sync_stored(dir) {
+        .Ok(r) => r.clone(),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("ynab-sync: ${e.message}")
+            return 1
+        }
+    } }
+    for failure in result.failures { std.sys.Stdio.eprintln("Not synced: $failure") }
+    if result.access_expired { std.sys.Stdio.eprintln("Open the app, and connect to your bank again in Bank.") }
+    if result.failures.len() > 0 { 1 } else { 0 }
+}

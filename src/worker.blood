@@ -74,19 +74,27 @@ pub fn perform(dir: str, move job: Job) -> Outcome
     }
 }
 
-priv fn sync_stored(dir: str) -> SyncResult needs { Api, Progress, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+/// Syncs with the stored configuration and imports, unless another sync is using them.
+pub fn sync_stored(dir: str) -> SyncResult needs { Api, Progress, std.sys.Clock, std.sys.Fs } fails { SyncError } {
     let config = load_config(dir)?
     create_store(dir)?
     try {
-        provide { sql.sqlite.Open(store_path(dir), .{}) } {
-            prepare_store()?
-            sync_all(config)?
-        }
+        std.sys.Fs.with_lock(lock_path(dir), .ExclusiveNonBlocking) { =>
+            provide { sql.sqlite.Open(store_path(dir), .{}) } {
+                prepare_store()?
+                sync_all(config)?
+            }
+        }?
     } catch {
         SyncError { message, fault } => fail SyncError { message, fault },
+        std.sys.IoError { kind: .WouldBlock, .. } => fail SyncError.new("Another sync is running. Try again when it is done."),
+        std.sys.IoError { kind, .. } => fail SyncError.new("Could not use ${lock_path(dir)}: ${kind.message()}"),
         e => fail store_error(e),
     }
 }
+
+/// Locked by a sync while it runs. The system unlocks it if the app is stopped.
+pub fn lock_path(dir: str) -> str { std.path.join(dir, "sync.lock") }
 
 /// Opens a page in the user's browser, without waiting for the browser to close.
 priv fn open_link(url: str) needs { std.sys.Process } fails { SyncError } {
