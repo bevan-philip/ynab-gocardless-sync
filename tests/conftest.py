@@ -258,9 +258,8 @@ def ynab():
     return FakeYNAB()
 
 
-@pytest.fixture(autouse=True)
-def network(monkeypatch, gocardless, ynab):
-    """Route all HTTP to the fakes; an unexpected host is a KeyError."""
+def route_http(monkeypatch, gocardless, ynab):
+    """Send all HTTP to the fakes; an unexpected host is a KeyError."""
     hosts = {"bankaccountdata.gocardless.com": gocardless, "api.ynab.com": ynab}
 
     def handle(self, request):
@@ -270,11 +269,20 @@ def network(monkeypatch, gocardless, ynab):
     monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", handle)
 
 
+def keep_files_in(monkeypatch, directory):
+    """Keep the real ~/.ynab_sync out of reach."""
+    monkeypatch.setattr(config, "CONFIG_DIR", directory / ".ynab_sync")
+    monkeypatch.setattr(config, "CONFIG_FILE", directory / ".ynab_sync" / "config.yaml")
+
+
+@pytest.fixture(autouse=True)
+def network(monkeypatch, gocardless, ynab):
+    route_http(monkeypatch, gocardless, ynab)
+
+
 @pytest.fixture(autouse=True)
 def config_file(monkeypatch, tmp_path):
-    """Keep the real ~/.ynab_sync out of reach."""
-    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path / ".ynab_sync")
-    monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / ".ynab_sync" / "config.yaml")
+    keep_files_in(monkeypatch, tmp_path)
     return config.CONFIG_FILE
 
 

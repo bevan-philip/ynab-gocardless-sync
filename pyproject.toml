@@ -71,6 +71,7 @@ truthiness-test-of-none-union = "ignore"  # An empty setting or option counts as
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.179.0",
     "jsonschema[format]>=4.26.0",
     "openapi-python-client==0.30.0",
     "pytest>=9.2.0",
