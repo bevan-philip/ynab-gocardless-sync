@@ -1,17 +1,22 @@
 import sqlite3
 import tempfile
+from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 
 import pytest
+from alembic import command, op
+from alembic.config import Config
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 
 from tests.conftest import YNAB_A, YNAB_B, keep_files_in
 from ynab_sync.errors import SyncError
 from ynab_sync.ledger import ImportedTransaction
-from ynab_sync.store import MIGRATIONS, TransactionStore
+from ynab_sync.store import TransactionStore
 
 TXN = ImportedTransaction("YNAB:-1000:2026-01-02:1", date(2026, 1, 2), -1000, "Shop", "id-1", "bank")
 
@@ -58,29 +63,83 @@ def test_database_is_private(database):
     assert database.stat().st_mode & 0o777 == 0o600
 
 
-def test_upgrades_the_first_version(database):
+# What databases looked like before Alembic, by their user_version
+FIRST_VERSION = """
+CREATE TABLE imported_transaction (
+    ynab_account_id TEXT NOT NULL,
+    import_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    payee TEXT NOT NULL,
+    bank_id TEXT,
+    bank_account_id TEXT NOT NULL,
+    removed INTEGER NOT NULL,
+    PRIMARY KEY (ynab_account_id, import_id)
+) STRICT;
+PRAGMA user_version = 1;
+"""
+SECOND_VERSION = f"""
+{FIRST_VERSION}
+ALTER TABLE imported_transaction ADD COLUMN replaced INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 2;
+"""
+
+
+@pytest.mark.parametrize("version", [FIRST_VERSION, SECOND_VERSION])
+def test_upgrades_databases_from_before_alembic(database, version):
     database.parent.mkdir()
-    with sqlite3.connect(database) as db:
-        db.executescript(f"{MIGRATIONS[0]} PRAGMA user_version = 1;")
+    with closing(sqlite3.connect(database)) as db, db:
+        db.executescript(version)
         db.execute(
-            "INSERT INTO imported_transaction VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO imported_transaction"
+            " (ynab_account_id, import_id, date, amount, payee, bank_id, bank_account_id, removed)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (YNAB_A, TXN.import_id, TXN.date.isoformat(), TXN.amount, TXN.payee, TXN.bank_id, TXN.bank_account_id, 0),
         )
-    db.close()
 
     assert contents() == [asdict(TXN)]
+    assert contents() == [asdict(TXN)]  # And it can be opened again
+
+
+def test_failed_upgrade_changes_nothing(database, monkeypatch):
+    database.parent.mkdir()
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript(FIRST_VERSION)
+        before = list(db.iterdump())
+
+    def add_then_fail(*args):
+        add_column(*args)
+        raise OperationalError("ALTER TABLE", {}, sqlite3.OperationalError("disk full"))
+
+    add_column = op.add_column
+    monkeypatch.setattr(op, "add_column", add_then_fail)
+    with pytest.raises(SyncError, match="disk full"):
+        contents()
+
+    with closing(sqlite3.connect(database)) as db:
+        assert list(db.iterdump()) == before
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+
+
+def test_migrations_lead_to_the_current_tables(database):
+    TransactionStore().load(YNAB_A)
+
+    alembic = Config()
+    alembic.set_main_option("script_location", "ynab_sync:migrations")
+    with create_engine(f"sqlite:///{database}").connect() as connection:
+        alembic.attributes["connection"] = connection
+        command.check(alembic)  # Raises if a migration is missing
 
 
 def test_unusable_databases_are_reported(database):
     TransactionStore().save(YNAB_A, [TXN])
-    with sqlite3.connect(database) as db:
-        db.execute("PRAGMA user_version = 99")
-    db.close()
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE alembic_version SET version_num = '9999'")
     with pytest.raises(SyncError, match="newer version"):
         contents()
 
     database.write_text("not a database" * 100)
-    with pytest.raises(SyncError, match="Could not use"):
+    with pytest.raises(SyncError, match=r"Could not use .*: file is not a database$"):
         contents()
 
 

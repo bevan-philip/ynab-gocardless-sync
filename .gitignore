@@ -12,3 +12,6 @@ wheels/
 .pytest_cache/
 .ruff_cache/
 .hypothesis/
+
+# Used by the alembic command
+alembic-scratch.db

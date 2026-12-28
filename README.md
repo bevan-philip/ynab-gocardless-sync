@@ -123,3 +123,13 @@ The API clients in `ynab_sync/ynab_api` and `ynab_sync/gocardless_api` are gener
 ```bash
 uv run scripts/generate_clients.py
 ```
+
+The tables of `transactions.db` are defined in `ynab_sync/tables.py`, and [Alembic](https://alembic.sqlalchemy.org) migrations in `ynab_sync/migrations` create and change them. `sync` applies the ones a database is missing. After changing a table, generate the next migration, with the next number, and check what it does:
+
+```bash
+uv run alembic upgrade head
+uv run alembic revision --autogenerate --rev-id 0003 -m "describe the change"
+uv run ruff format
+```
+
+These commands compare the tables with a scratch database, `alembic-scratch.db`, and never touch your own. Delete it if you edit a migration that it already has.

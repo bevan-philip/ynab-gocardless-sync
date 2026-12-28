@@ -9,6 +9,8 @@ dependencies = [
     "click>=8.1.7",
     "httpx2>=2.18.2",
     "attrs>=22.2.0",
+    "alembic>=1.20.1",
+    "sqlalchemy>=2.1.10",
 ]
 
 [project.scripts]
@@ -23,6 +25,9 @@ packages = ["ynab_sync"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.alembic]
+script_location = "%(here)s/ynab_sync/migrations"
 
 [tool.ruff]
 line-length = 120
@@ -48,6 +53,10 @@ ignore = [
     "INP001",  # Not a package
     "S603",    # Runs a fixed command
     "S607",    # From the project's own environment
+]
+"ynab_sync/migrations/*" = [
+    "INP001",  # Alembic loads these by path
+    "N999",    # And orders them by number
 ]
 "tests/*" = [
     "A002",     # run(input=...) is named after click's
