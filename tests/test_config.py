@@ -31,7 +31,7 @@ def test_failed_save_keeps_the_old_config(config_file, monkeypatch):
     assert list(config_file.parent.iterdir()) == [config_file]
 
 
-@pytest.mark.parametrize("content", [None, "", "ynab:\n"])
+@pytest.mark.parametrize("content", [None, "", "ynab:\nsync_start_date:\n"])
 def test_missing_parts_are_filled_in(config_file, content):
     if content is not None:
         config_file.parent.mkdir()
@@ -51,6 +51,26 @@ def test_invalid_config_is_reported_without_quoting_it(config_file):
         load_config()
 
     assert "secret" not in error.value.message
+
+
+@pytest.mark.parametrize("written", ["2025-03-09", "'2025-03-09'", "2025-03-09 12:30:00"])
+def test_dates_need_no_quotes(config_file, written):
+    config_file.parent.mkdir()
+    config_file.write_text(f"sync_start_date: {written}\naccount_last_sync:\n  account: {written}\n  other:\n")
+
+    config = load_config()
+
+    assert config["sync_start_date"] == "2025-03-09"
+    assert config["account_last_sync"] == {"account": "2025-03-09"}
+
+
+@pytest.mark.parametrize("content", ["sync_start_date: soon", "account_last_sync: {account: 9}"])
+def test_invalid_dates_are_reported(config_file, content):
+    config_file.parent.mkdir()
+    config_file.write_text(content)
+
+    with pytest.raises(SyncError, match="not like 2023-01-01"):
+        load_config()
 
 
 def test_last_sync_from_older_versions_becomes_the_start_date(config_file):
