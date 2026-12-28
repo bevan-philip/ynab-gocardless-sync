@@ -43,6 +43,7 @@ class ImportedTransaction:
 
     def update(self, txn: BankTransaction, bank_account_id: str) -> None:
         """Take over how the bank describes it now."""
+        self._require(State.LIVE)
         self.date = txn.date
         self.amount = txn.amount
         self.payee = txn.payee
@@ -51,11 +52,17 @@ class ImportedTransaction:
 
     def supersede(self) -> None:
         """Record that another import has taken its place in YNAB."""
+        self._require(State.LIVE)
         self.replaced = True
 
     def remove(self) -> None:
         """Record that it is no longer in YNAB."""
+        self._require(State.LIVE, State.SUPERSEDED)
         self.removed = True
+
+    def _require(self, *states: State) -> None:
+        if self.state not in states:
+            raise ValueError(f"{self.import_id} is {self.state}")
 
 
 @dataclass
@@ -81,7 +88,7 @@ def reconcile(
     the changed ones, which depend on what YNAB allows. The new ones are
     returned, not added.
     """
-    live = [txn for txn in imported if not txn.removed and not txn.replaced]
+    live = [txn for txn in imported if txn.state == State.LIVE]
     unusable = {None} | _repeated_ids(live) | _repeated_ids(booked)
 
     known_by_id = {txn.bank_id: txn for txn in live if txn.bank_id not in unusable}
