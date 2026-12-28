@@ -52,3 +52,12 @@ class ImportedTransactionRow(Base):
     bank_id: Mapped[str | None]
     bank_account_id: Mapped[str]
     state: Mapped[State] = mapped_column(server_default=text("'live'"))
+
+
+class AccountSyncRow(Base):
+    __tablename__ = "account_sync"
+    __table_args__ = ({"sqlite_strict": True},)
+
+    ynab_account_id: Mapped[str] = mapped_column(primary_key=True)
+    start_date: Mapped[date]  # The sync_start_date it was synced with
+    last_sync: Mapped[date]

@@ -128,7 +128,7 @@ The tables of `transactions.db` are defined in `ynab_sync/tables.py`, and [Alemb
 
 ```bash
 uv run alembic upgrade head
-uv run alembic revision --autogenerate --rev-id 0004 -m "describe the change"
+uv run alembic revision --autogenerate --rev-id 0005 -m "describe the change"
 uv run ruff format
 ```
 

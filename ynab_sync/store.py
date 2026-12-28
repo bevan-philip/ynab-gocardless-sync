@@ -1,7 +1,8 @@
-"""Remembers which transactions were imported, between syncs, in a SQLite database."""
+"""Remembers what was imported and when, between syncs, in a SQLite database."""
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import date
 from functools import cached_property
 
 from sqlalchemy import Engine, NullPool, create_engine, select, text
@@ -11,7 +12,7 @@ from sqlalchemy.orm import Session
 from . import config, migrations
 from .errors import SyncError
 from .ledger import ImportedTransaction
-from .tables import ImportedTransactionRow
+from .tables import AccountSyncRow, ImportedTransactionRow
 
 
 class TransactionStore:
@@ -57,6 +58,17 @@ class TransactionStore:
                         state=txn.state,
                     )
                 )
+
+    def last_sync(self, ynab_account_id: str, start_date: date) -> date | None:
+        """Get when an account was last synced, or None if that was never, or with another start date."""
+        with self._transaction() as session:
+            row = session.get(AccountSyncRow, ynab_account_id)
+            return row.last_sync if row and row.start_date == start_date else None
+
+    def record_sync(self, ynab_account_id: str, start_date: date, day: date) -> None:
+        """Remember that an account was synced on a day."""
+        with self._transaction() as session:
+            session.merge(AccountSyncRow(ynab_account_id=ynab_account_id, start_date=start_date, last_sync=day))
 
     @contextmanager
     def _transaction(self) -> Generator[Session]:
