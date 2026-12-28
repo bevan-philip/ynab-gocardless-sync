@@ -1,6 +1,10 @@
+from collections import Counter
+from dataclasses import replace
 from datetime import date
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from ynab_sync.ledger import Changes, reconcile
 from ynab_sync.transactions import BankTransaction
@@ -115,3 +119,88 @@ def test_transactions_that_were_not_asked_for_are_not_withdrawn(asked):
     sync(imported, seen(5))
 
     assert not sync(imported, seen(9, -1), **asked).withdrawn
+
+
+def transactions(bank_ids) -> st.SearchStrategy[list[BankTransaction]]:
+    """Lists of booked transactions, from so few values that many look the same."""
+    return st.lists(
+        st.builds(
+            seen,
+            st.integers(2, 4),
+            st.sampled_from([-2500, 900]),
+            st.sampled_from(["Cafe", "Bakery"]),
+            bank_ids,
+        ),
+        max_size=8,
+    )
+
+
+ANY_IDS = st.sampled_from([None, "1", "2", "3"])  # Missing, repeated, and used again
+NO_IDS = st.none()
+
+
+def described(transactions):
+    return Counter((t.date, t.amount, t.payee, t.bank_id) for t in transactions)
+
+
+def sync_all(imported, booked, **asked):
+    """Sync, with YNAB allowing every change."""
+    changes = sync(imported, *booked, **asked)
+    for known, txn in changes.changed:
+        known.update(txn, "bank")
+    for known in changes.withdrawn:
+        known.removed = True
+    return changes
+
+
+def live(imported):
+    return [t for t in imported if not t.removed]
+
+
+@given(st.lists(transactions(ANY_IDS), min_size=1, max_size=5))
+def test_always_ends_up_with_what_the_bank_lists(lists):
+    imported = []
+    for booked in lists:
+        sync_all(imported, booked)
+
+        assert described(live(imported)) == described(booked)
+        assert len({t.import_id for t in imported}) == len(imported)
+
+
+@given(transactions(ANY_IDS), transactions(ANY_IDS), st.data())
+def test_the_order_of_the_list_does_not_matter(before, booked, data):
+    imported = []
+    sync_all(imported, before)
+    sync_all(imported, booked)
+
+    assert sync_all(imported, data.draw(st.permutations(booked))) == Changes()
+
+
+@given(transactions(ANY_IDS), st.integers(2, 4), st.booleans())
+def test_asking_for_fewer_days_changes_nothing(booked, since, first_day_listed):
+    imported = []
+    sync_all(imported, booked)
+
+    listed = [t for t in booked if t.date.day > since or (first_day_listed and t.date.day == since)]
+    assert sync_all(imported, listed, since=since) == Changes()
+
+
+@given(transactions(ANY_IDS))
+def test_losing_and_gaining_ids_changes_nothing(booked):
+    imported = []
+    sync_all(imported, booked)
+
+    assert sync_all(imported, [replace(t, bank_id=None) for t in booked]) == Changes()
+    assert sync_all(imported, booked) == Changes()
+
+
+@given(transactions(NO_IDS), transactions(NO_IDS))
+def test_without_ids_only_the_difference_is_replaced(before, after):
+    imported = []
+    sync_all(imported, before)
+
+    changes = sync_all(imported, after)
+
+    assert not changes.changed
+    assert described(changes.new) == described(after) - described(before)
+    assert described(changes.withdrawn) == described(before) - described(after)
