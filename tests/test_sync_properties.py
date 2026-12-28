@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import override
 
+import httpx2
 import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
@@ -44,6 +45,7 @@ class SyncMachine(RuleBasedStateMachine):
         self.gocardless = FakeGoCardless()
         self.ynab = FakeYNAB()
         self.writes_left = None  # Until YNAB starts to fail
+        self.answers_left = None  # Until one from YNAB is lost
         self.bank_account = BANK_A
         self.known = []
         self.listed = []  # By the bank, in its order
@@ -71,7 +73,12 @@ class SyncMachine(RuleBasedStateMachine):
             if not self.writes_left:
                 return FakeYNAB.error(429, "Try again later")
             self.writes_left -= 1
-        return self.ynab(request)
+        response = self.ynab(request)
+        if request.method != "GET" and self.answers_left is not None:
+            if not self.answers_left:
+                raise httpx2.ReadTimeout("The read operation timed out")
+            self.answers_left -= 1
+        return response
 
     def row(self, purchase):
         """Get its row in YNAB, if it has one. A failed sync can leave the one it replaces, too."""
@@ -146,6 +153,16 @@ class SyncMachine(RuleBasedStateMachine):
         self.writes_left = writes
         self.run_sync()
         self.writes_left = None
+
+    @rule(answers=st.integers(0, 4))
+    def sync_again_after_a_lost_answer(self, answers):
+        """YNAB does what it was asked, but the sync cannot know."""
+        expected = self.expected()
+        self.answers_left = answers
+        self.run_sync()
+        self.answers_left = None
+        assert not self.run_sync().failures
+        assert self.contents() == expected
 
     @precondition(lambda self: self.listed)
     @rule()
