@@ -3,6 +3,7 @@
 import tempfile
 from dataclasses import dataclass
 from datetime import date, timedelta
+from itertools import product
 from pathlib import Path
 from typing import override
 
@@ -291,3 +292,65 @@ def test_a_failed_replacement_is_finished_on_the_first_day_asked_for(machine):
     machine.change(machine.known[0], 3, -6000)
     machine.sync_with_failure(1)  # Creates the replacement
     machine.sync()
+
+
+PART = {"id": "s0", "transaction_id": "", "amount": 0, "deleted": False}
+TRANSFER_PART = {**PART, "id": "s1", "transfer_account_id": YNAB_B}
+BY_THE_USER = {
+    "nothing": {},
+    "annotated": {"memo": "Lunch", "approved": True},
+    "split": {"memo": "Lunch", "subtransactions": [PART]},
+    "no longer split": {"memo": "Lunch", "subtransactions": [{**TRANSFER_PART, "deleted": True}]},
+    "deleted": {"deleted": True},
+    "reconciled": {"cleared": "reconciled"},
+    "transfer": {"transfer_account_id": YNAB_B},
+    "split with a transfer": {"subtransactions": [PART, TRANSFER_PART]},
+}
+LEFT_ALONE = {"deleted", "reconciled", "transfer", "split with a transfer"}
+
+
+def test_every_change_by_the_bank_meets_every_change_by_the_user(machine):
+    """All the combinations in one sync, each as a purchase of its own."""
+    date, new_date, users_date = machine.day(3), machine.day(2), machine.day(40)
+    by_the_bank = [None, *product([date, new_date], [-5000, -6000])]  # Withdrawn, or what it is now
+    by_the_user = list(product(BY_THE_USER, [date, users_date], [-5000, -7000]))
+
+    def in_ynab():
+        """Get what matters of each row, and fail if a purchase has two."""
+        fields = ("date", "amount", "memo", "approved", "cleared")
+        rows = [r for r in machine.ynab.rows if not r["deleted"]]
+        found = {r["payee_name"]: tuple(r.get(field) for field in fields) for r in rows}
+        assert len(found) == len(rows)
+        return found
+
+    cases = list(product(by_the_bank, by_the_user))
+    for _ in cases:
+        machine.book(3, -5000, 0)
+    machine.sync()
+
+    expected = {}
+    for purchase, (listed, (action, row_date, row_amount)) in zip(machine.known, cases, strict=True):
+        row = machine.row(purchase)
+        row |= {"date": row_date, "amount": row_amount, **BY_THE_USER[action]}
+        kept = (row_date, row_amount, row.get("memo"), row["approved"], row["cleared"])
+        if listed is None:
+            machine.listed.remove(purchase)
+        else:
+            purchase.date, purchase.amount = listed
+
+        if action in LEFT_ALONE or listed == (date, -5000):
+            if action != "deleted":
+                expected[purchase.id] = kept
+        elif listed and action == "split":  # Replaced
+            expected[purchase.id] = (*listed, None, False, "cleared")
+        elif listed:  # Only what the bank changed
+            listed_date, listed_amount = listed
+            expected[purchase.id] = (
+                row_date if listed_date == date else listed_date,
+                row_amount if listed_amount == -5000 else listed_amount,
+                *kept[2:],
+            )
+
+    for _ in range(2):  # The second has nothing left to do
+        assert not machine.run_sync().failures
+        assert in_ynab() == expected

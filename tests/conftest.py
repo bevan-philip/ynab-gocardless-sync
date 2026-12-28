@@ -224,7 +224,8 @@ class FakeYNAB:
         PATCH_TRANSACTIONS.validate(body)
         for change in body["transactions"]:
             row = self.row(change["id"])
-            ignored = {"date", "amount"} if row.get("subtransactions") else set()
+            split = any(not part["deleted"] for part in row.get("subtransactions", []))
+            ignored = {"date", "amount"} if split else set()
             row.update({"approved": False, **{k: v for k, v in change.items() if k not in ignored}})
         return httpx2.Response(
             200, json={"data": {"transaction_ids": [t["id"] for t in body["transactions"]], "server_knowledge": 1}}
