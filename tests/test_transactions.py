@@ -1,6 +1,10 @@
-from datetime import date, timedelta
+from datetime import date, time, timedelta
+from decimal import Decimal
 
-from tests.conftest import booked
+from hypothesis import given
+from hypothesis import strategies as st
+
+from tests.conftest import POST_TRANSACTIONS, YNAB_A, booked
 from ynab_sync.gocardless_api.models import TransactionSchema
 from ynab_sync.transactions import read_bank_transactions
 
@@ -62,3 +66,49 @@ def test_future_transactions_are_left_for_a_later_sync():
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
 
     assert convert(booked(tomorrow, "-1.00")) == []
+
+
+def optional(strategy):
+    return st.none() | strategy
+
+
+TODAY = date.today()  # Later ones would be left out
+DATES = st.dates(max_value=TODAY).map(date.isoformat)
+DATE_TIMES = st.builds("{}T{}Z".format, DATES, st.times().map(time.isoformat))
+NAMES = st.text() | st.text(min_size=195, max_size=205)  # Around what YNAB takes
+BOOKED = st.builds(
+    booked,
+    optional(DATES),
+    st.integers(-(10**12), 10**12).map(lambda amount: f"{Decimal(amount) / 1000:f}"),
+    bookingDateTime=optional(DATE_TIMES),
+    valueDate=optional(DATES),
+    valueDateTime=optional(DATE_TIMES),
+    creditorName=optional(NAMES),
+    debtorName=optional(NAMES),
+    remittanceInformationUnstructured=optional(NAMES),
+    remittanceInformationUnstructuredArray=optional(st.lists(st.text())),
+    transactionId=optional(st.text()),
+)
+
+
+@given(BOOKED)
+def test_whatever_the_bank_sends_becomes_what_ynab_accepts(sent):
+    dated = any(sent[key] for key in ("bookingDate", "bookingDateTime", "valueDate", "valueDateTime"))
+
+    result = convert(sent)
+
+    assert len(result) == dated
+    for txn in result:
+        assert Decimal(txn.amount) == Decimal(sent["transactionAmount"]["amount"]) * 1000
+        assert txn.bank_id != ""
+        new = {"account_id": YNAB_A, "date": txn.date.isoformat(), "amount": txn.amount, "payee_name": txn.payee}
+        POST_TRANSACTIONS.validate({"transactions": [new]})
+        assert txn.payee
+
+
+@given(st.lists(BOOKED, max_size=5))
+def test_transactions_are_converted_one_by_one(sent):
+    def fields(transactions):
+        return [(t.date, t.amount, t.payee, t.bank_id) for t in transactions]
+
+    assert fields(convert(*sent)) == [field for txn in sent for field in fields(convert(txn))]
