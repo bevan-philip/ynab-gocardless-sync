@@ -3,18 +3,20 @@
 import tempfile
 from dataclasses import dataclass
 from datetime import date, timedelta
+from itertools import product
 from pathlib import Path
 from typing import override
 
+import httpx2
 import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, precondition, rule
 
-from tests.conftest import BANK_A, BANK_NEW, YNAB_A, FakeGoCardless, FakeYNAB, booked, keep_files_in, route_http
-from ynab_sync.sync import sync_transactions
+from tests.conftest import BANK_A, BANK_NEW, YNAB_A, YNAB_B, FakeGoCardless, FakeYNAB, booked, keep_files_in, route_http
+from ynab_sync import sync, transactions
 
-# Few enough that transactions often look the same, and all within the lookback
+# Few enough that transactions often look the same, and all within the lookback, even some days later
 DAYS_AGO = st.integers(0, 9)
 AMOUNTS = st.sampled_from([-5000, -6000, 7500])
 
@@ -41,9 +43,20 @@ class SyncMachine(RuleBasedStateMachine):
         self.monkeypatch = pytest.MonkeyPatch()
         self.directory = tempfile.TemporaryDirectory()
         self.today = date.today()
+        machine = self
+
+        class Clock(date):
+            @classmethod
+            @override
+            def today(cls):
+                return machine.today
+
+        self.monkeypatch.setattr(sync, "date", Clock)
+        self.monkeypatch.setattr(transactions, "date", Clock)
         self.gocardless = FakeGoCardless()
         self.ynab = FakeYNAB()
         self.writes_left = None  # Until YNAB starts to fail
+        self.answers_left = None  # Until one from YNAB is lost
         self.bank_account = BANK_A
         self.known = []
         self.listed = []  # By the bank, in its order
@@ -71,7 +84,12 @@ class SyncMachine(RuleBasedStateMachine):
             if not self.writes_left:
                 return FakeYNAB.error(429, "Try again later")
             self.writes_left -= 1
-        return self.ynab(request)
+        response = self.ynab(request)
+        if request.method != "GET" and self.answers_left is not None:
+            if not self.answers_left:
+                raise httpx2.ReadTimeout("The read operation timed out")
+            self.answers_left -= 1
+        return response
 
     def row(self, purchase):
         """Get its row in YNAB, if it has one. A failed sync can leave the one it replaces, too."""
@@ -86,13 +104,13 @@ class SyncMachine(RuleBasedStateMachine):
         self.known.append(purchase)
         self.listed.insert(position, purchase)
 
-    @precondition(lambda self: self.listed)
-    @rule(purchase=one_of(lambda self: self.listed), days_ago=DAYS_AGO, amount=AMOUNTS)
+    @precondition(lambda self: self.recent(self.listed))
+    @rule(purchase=one_of(lambda self: self.recent(self.listed)), days_ago=DAYS_AGO, amount=AMOUNTS)
     def change(self, purchase, days_ago, amount):
         purchase.date, purchase.amount = self.day(days_ago), amount
 
-    @precondition(lambda self: self.known)
-    @rule(purchase=one_of(lambda self: self.known))
+    @precondition(lambda self: self.recent(self.known))
+    @rule(purchase=one_of(lambda self: self.recent(self.known)))
     def withdraw_or_restore(self, purchase):
         if purchase in self.listed:
             self.listed.remove(purchase)
@@ -120,6 +138,11 @@ class SyncMachine(RuleBasedStateMachine):
 
     @precondition(lambda self: self.in_ynab())
     @rule(purchase=one_of(lambda self: self.in_ynab()))
+    def make_transfer(self, purchase):
+        self.row(purchase)["transfer_account_id"] = YNAB_B
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()))
     def delete(self, purchase):
         self.ynab.delete(self.row(purchase)["id"])
         purchase.deleted = True
@@ -128,10 +151,10 @@ class SyncMachine(RuleBasedStateMachine):
 
     @rule()
     def sync(self):
-        expected = self.expected()
+        expected, listed = self.expected(), self.asked_for()
         assert not self.run_sync().failures
         assert self.contents() == expected
-        if self.listed:
+        if listed:
             assert self.ynab.amounts().total() == len(expected), "Something is in YNAB more than once"
 
     # Whether a deleted one counts as new, should it come back, depends on how far the sync gets
@@ -142,7 +165,24 @@ class SyncMachine(RuleBasedStateMachine):
         self.run_sync()
         self.writes_left = None
 
-    @precondition(lambda self: self.listed)
+    @rule(answers=st.integers(0, 4))
+    def sync_again_after_a_lost_answer(self, answers):
+        """YNAB does what it was asked, but the sync cannot know."""
+        expected = self.expected()
+        self.answers_left = answers
+        self.run_sync()
+        self.answers_left = None
+        assert not self.run_sync().failures
+        assert self.contents() == expected
+
+    @precondition(lambda self: self.recent(self.listed))
+    @rule(days=st.integers(1, 5))
+    def pass_days(self, days):
+        """Let some days pass after a sync, so that later ones do not ask for the oldest transactions."""
+        self.sync()
+        self.today += timedelta(days=days)
+
+    @precondition(lambda self: self.recent(self.listed))
     @rule()
     def reconnect(self):
         """Get a new account id for the same bank account."""
@@ -158,7 +198,7 @@ class SyncMachine(RuleBasedStateMachine):
                 for p in self.listed
             ]
         }
-        return sync_transactions(self.config)
+        return sync.sync_transactions(self.config)
 
     def has_outdated_split(self, purchase):
         """Whether it is a split that a sync has to replace, because YNAB cannot change those."""
@@ -166,9 +206,23 @@ class SyncMachine(RuleBasedStateMachine):
         return (
             row is not None
             and bool(row.get("subtransactions"))
-            and row["cleared"] != "reconciled"
+            and not self.is_locked(row)
             and (row["date"], row["amount"]) != (purchase.date, purchase.amount)
         )
+
+    @staticmethod
+    def is_locked(row):
+        return row.get("cleared") == "reconciled" or bool(row.get("transfer_account_id"))
+
+    def recent(self, purchases):
+        """Get those the bank may still do something to. Syncs do not look back far enough for all of them."""
+        return [p for p in purchases if p.date >= self.day(9)]
+
+    def asked_for(self):
+        """Get what the bank lists of the days that the next sync asks for."""
+        last = self.config["account_last_sync"].get(YNAB_A)
+        since = (date.fromisoformat(last) - timedelta(days=14)).isoformat() if last else ""
+        return [p for p in self.listed if p.date >= max(since, str(self.config["sync_start_date"]))]
 
     def in_ynab(self):
         return [p for p in self.known if self.row(p)]
@@ -181,11 +235,11 @@ class SyncMachine(RuleBasedStateMachine):
     def expected(self):
         """Work out what YNAB should hold after a sync. To be called right before one."""
         expected = self.contents()
-        if not self.listed:
+        if not self.asked_for():
             return expected
         for purchase in self.known:
             row = self.row(purchase) or {}
-            if row.get("cleared") == "reconciled":
+            if self.is_locked(row):
                 continue
             if purchase not in self.listed:
                 expected.pop(purchase.id, None)
@@ -238,3 +292,65 @@ def test_a_failed_replacement_is_finished_on_the_first_day_asked_for(machine):
     machine.change(machine.known[0], 3, -6000)
     machine.sync_with_failure(1)  # Creates the replacement
     machine.sync()
+
+
+PART = {"id": "s0", "transaction_id": "", "amount": 0, "deleted": False}
+TRANSFER_PART = {**PART, "id": "s1", "transfer_account_id": YNAB_B}
+BY_THE_USER = {
+    "nothing": {},
+    "annotated": {"memo": "Lunch", "approved": True},
+    "split": {"memo": "Lunch", "subtransactions": [PART]},
+    "no longer split": {"memo": "Lunch", "subtransactions": [{**TRANSFER_PART, "deleted": True}]},
+    "deleted": {"deleted": True},
+    "reconciled": {"cleared": "reconciled"},
+    "transfer": {"transfer_account_id": YNAB_B},
+    "split with a transfer": {"subtransactions": [PART, TRANSFER_PART]},
+}
+LEFT_ALONE = {"deleted", "reconciled", "transfer", "split with a transfer"}
+
+
+def test_every_change_by_the_bank_meets_every_change_by_the_user(machine):
+    """All the combinations in one sync, each as a purchase of its own."""
+    date, new_date, users_date = machine.day(3), machine.day(2), machine.day(40)
+    by_the_bank = [None, *product([date, new_date], [-5000, -6000])]  # Withdrawn, or what it is now
+    by_the_user = list(product(BY_THE_USER, [date, users_date], [-5000, -7000]))
+
+    def in_ynab():
+        """Get what matters of each row, and fail if a purchase has two."""
+        fields = ("date", "amount", "memo", "approved", "cleared")
+        rows = [r for r in machine.ynab.rows if not r["deleted"]]
+        found = {r["payee_name"]: tuple(r.get(field) for field in fields) for r in rows}
+        assert len(found) == len(rows)
+        return found
+
+    cases = list(product(by_the_bank, by_the_user))
+    for _ in cases:
+        machine.book(3, -5000, 0)
+    machine.sync()
+
+    expected = {}
+    for purchase, (listed, (action, row_date, row_amount)) in zip(machine.known, cases, strict=True):
+        row = machine.row(purchase)
+        row |= {"date": row_date, "amount": row_amount, **BY_THE_USER[action]}
+        kept = (row_date, row_amount, row.get("memo"), row["approved"], row["cleared"])
+        if listed is None:
+            machine.listed.remove(purchase)
+        else:
+            purchase.date, purchase.amount = listed
+
+        if action in LEFT_ALONE or listed == (date, -5000):
+            if action != "deleted":
+                expected[purchase.id] = kept
+        elif listed and action == "split":  # Replaced
+            expected[purchase.id] = (*listed, None, False, "cleared")
+        elif listed:  # Only what the bank changed
+            listed_date, listed_amount = listed
+            expected[purchase.id] = (
+                row_date if listed_date == date else listed_date,
+                row_amount if listed_amount == -5000 else listed_amount,
+                *kept[2:],
+            )
+
+    for _ in range(2):  # The second has nothing left to do
+        assert not machine.run_sync().failures
+        assert in_ynab() == expected

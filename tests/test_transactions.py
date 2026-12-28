@@ -1,10 +1,12 @@
 from datetime import date, time, timedelta
 from decimal import Decimal
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from tests.conftest import POST_TRANSACTIONS, YNAB_A, booked
+from ynab_sync.errors import SyncError
 from ynab_sync.gocardless_api.models import TransactionSchema
 from ynab_sync.transactions import read_bank_transactions
 
@@ -68,6 +70,28 @@ def test_future_transactions_are_left_for_a_later_sync():
     assert convert(booked(tomorrow, "-1.00")) == []
 
 
+# The schema allows any text for these
+@pytest.mark.parametrize("amount", ["", "abc", "1,50", "NaN", "sNaN", "-Infinity", "1e400", "1e999999999", str(2**63)])
+def test_unreadable_amounts_are_reported(amount):
+    with pytest.raises(SyncError, match="amount that could not be read"):
+        convert(booked("2026-01-02", amount))
+
+
+@pytest.mark.parametrize("day", ["soon", "02/01/2026", "2026-02-30", "2026-1-2", "0000-01-01"])
+def test_unreadable_dates_are_reported(day):
+    with pytest.raises(SyncError, match="date that could not be read"):
+        convert(booked(day, "-1.00"))
+
+
+@given(st.text() | st.dates().map(str), st.text() | st.decimals().map(str))
+def test_any_text_is_either_read_or_reported(day, amount):
+    try:
+        result = convert(booked(day, amount))
+    except SyncError:
+        return
+    assert all(abs(Decimal(amount) * 1000 - txn.amount) < 1 for txn in result)
+
+
 def optional(strategy):
     return st.none() | strategy
 
@@ -75,7 +99,9 @@ def optional(strategy):
 TODAY = date.today()  # Later ones would be left out
 DATES = st.dates(max_value=TODAY).map(date.isoformat)
 DATE_TIMES = st.builds("{}T{}Z".format, DATES, st.times().map(time.isoformat))
-NAMES = st.text() | st.text(min_size=195, max_size=205)  # Around what YNAB takes
+HALVES = st.characters(categories=["Cs"])  # Of characters, which JSON allows
+TEXT = st.text() | st.text(HALVES, min_size=1)
+NAMES = TEXT | st.text(min_size=195, max_size=205)  # Around what YNAB takes
 BOOKED = st.builds(
     booked,
     optional(DATES),
@@ -86,8 +112,8 @@ BOOKED = st.builds(
     creditorName=optional(NAMES),
     debtorName=optional(NAMES),
     remittanceInformationUnstructured=optional(NAMES),
-    remittanceInformationUnstructuredArray=optional(st.lists(st.text())),
-    transactionId=optional(st.text()),
+    remittanceInformationUnstructuredArray=optional(st.lists(TEXT)),
+    transactionId=optional(TEXT),
 )
 
 
@@ -104,6 +130,7 @@ def test_whatever_the_bank_sends_becomes_what_ynab_accepts(sent):
         new = {"account_id": YNAB_A, "date": txn.date.isoformat(), "amount": txn.amount, "payee_name": txn.payee}
         POST_TRANSACTIONS.validate({"transactions": [new]})
         assert txn.payee
+        assert f"{txn.payee}{txn.bank_id}".encode()
 
 
 @given(st.lists(BOOKED, max_size=5))

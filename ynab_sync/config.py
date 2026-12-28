@@ -37,9 +37,19 @@ def load_config() -> dict[str, Any]:
     # syncing now starts.
     if "last_sync" in config:
         config.setdefault("sync_start_date", str(config.pop("last_sync"))[:10])
-    config.setdefault("sync_start_date", (date.today() - timedelta(days=7)).isoformat())
-    config["account_last_sync"] = config.get("account_last_sync") or {}
+    default_start = date.today() - timedelta(days=7)
+    config["sync_start_date"] = _iso_date(config.get("sync_start_date") or default_start)
+    last_syncs = config.get("account_last_sync") or {}
+    config["account_last_sync"] = {account: _iso_date(day) for account, day in last_syncs.items() if day}
     return config
+
+
+def _iso_date(value: object) -> str:
+    # Without quotes, which are easily left out by hand, YAML reads it as a date
+    try:
+        return date.fromisoformat(str(value)[:10]).isoformat()
+    except ValueError:
+        raise SyncError(f"{CONFIG_FILE} has a date that is not like 2023-01-01: {value!r}") from None
 
 
 def save_config(config: dict[str, Any]) -> None:

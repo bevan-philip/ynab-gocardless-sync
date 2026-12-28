@@ -94,6 +94,8 @@ def reconcile(
     listed = set(same_id.values())
     unlisted = [known for known in live if known not in listed]
     unknown = [txn for txn in booked if txn not in same_id]
+    # Those with an id go first, as the ones without can still match what is left after this
+    unknown.sort(key=lambda txn: txn.bank_id in unusable)
     matches |= _match_content([known for known in unlisted if known.bank_id in unusable], unknown)
     matches |= _match_content(
         [known for known in unlisted if known.bank_id not in unusable],
