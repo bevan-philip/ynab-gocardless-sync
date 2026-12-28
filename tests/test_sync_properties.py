@@ -11,7 +11,7 @@ from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, precondition, rule
 
-from tests.conftest import BANK_A, BANK_NEW, YNAB_A, FakeGoCardless, FakeYNAB, booked, keep_files_in, route_http
+from tests.conftest import BANK_A, BANK_NEW, YNAB_A, YNAB_B, FakeGoCardless, FakeYNAB, booked, keep_files_in, route_http
 from ynab_sync.sync import sync_transactions
 
 # Few enough that transactions often look the same, and all within the lookback
@@ -120,6 +120,11 @@ class SyncMachine(RuleBasedStateMachine):
 
     @precondition(lambda self: self.in_ynab())
     @rule(purchase=one_of(lambda self: self.in_ynab()))
+    def make_transfer(self, purchase):
+        self.row(purchase)["transfer_account_id"] = YNAB_B
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()))
     def delete(self, purchase):
         self.ynab.delete(self.row(purchase)["id"])
         purchase.deleted = True
@@ -166,9 +171,13 @@ class SyncMachine(RuleBasedStateMachine):
         return (
             row is not None
             and bool(row.get("subtransactions"))
-            and row["cleared"] != "reconciled"
+            and not self.is_locked(row)
             and (row["date"], row["amount"]) != (purchase.date, purchase.amount)
         )
+
+    @staticmethod
+    def is_locked(row):
+        return row.get("cleared") == "reconciled" or bool(row.get("transfer_account_id"))
 
     def in_ynab(self):
         return [p for p in self.known if self.row(p)]
@@ -185,7 +194,7 @@ class SyncMachine(RuleBasedStateMachine):
             return expected
         for purchase in self.known:
             row = self.row(purchase) or {}
-            if row.get("cleared") == "reconciled":
+            if self.is_locked(row):
                 continue
             if purchase not in self.listed:
                 expected.pop(purchase.id, None)
