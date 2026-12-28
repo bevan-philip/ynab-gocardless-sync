@@ -93,7 +93,7 @@ def test_configure_from_scratch(run, read_config):
     config = read_config()
     assert config["ynab"] == {"api_key": "ynab-key", "budget_id": "plan-1"}
     assert config["gocardless"] == {"secret_id": "id", "secret_key": "key"}
-    assert config["sync_start_date"] == "2026-01-01"
+    assert config["sync_start_date"] == date(2026, 1, 1)
 
 
 def test_configure_keeps_current_values_without_showing_secrets(run, write_config, read_config):

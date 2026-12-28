@@ -1,17 +1,18 @@
-"""The user's settings and credentials, kept in one YAML file."""
+"""The user's settings and credentials, kept in one TOML file."""
 
 import os
 import tempfile
+import tomllib
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date, timedelta
 from pathlib import Path
 
-import yaml
+import tomlkit
 
 from .errors import SyncError
 
 CONFIG_DIR = Path.home() / ".ynab_sync"
-CONFIG_FILE = CONFIG_DIR / "config.yaml"
+CONFIG_FILE = CONFIG_DIR / "config.toml"
 
 
 @dataclass
@@ -79,24 +80,21 @@ def ensure_config_dir() -> None:
 def load_config() -> Config:
     """Load the configuration, filling in whatever is missing."""
     try:
-        content = yaml.safe_load(CONFIG_FILE.read_text())
+        content = tomllib.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        content = None
-    except yaml.YAMLError as e:
-        # Not the parser's message: it quotes the file, which holds credentials
-        raise SyncError(f"{CONFIG_FILE} is not valid YAML. Fix it, or delete it to start again.") from e
+        content = {}
+    except ValueError as e:  # Not TOML, or not even text
+        # Not the parser's message: it can quote the file, which holds credentials
+        raise SyncError(f"{CONFIG_FILE} is not valid TOML. Fix it, or delete it to start again.") from e
 
-    content = _section(content, "settings")
-    ynab = _texts(content.get("ynab"), "ynab")
-    gocardless = _texts(content.get("gocardless"), "gocardless")
-    # last_sync was a single date for all accounts. Where it had got to is where
-    # syncing now starts.
-    start = content.get("sync_start_date") or content.get("last_sync")
+    ynab = _texts(content, "ynab")
+    gocardless = _texts(content, "gocardless")
+    start = content.get("sync_start_date")
     return Config(
         ynab=YNABConfig(**{key: ynab.get(key) for key in _names(YNABConfig)}),
         gocardless=GoCardlessConfig(**{key: gocardless.get(key) for key in _names(GoCardlessConfig)}),
         sync_start_date=_date(start) if start else date.today() - timedelta(days=7),
-        account_mappings=_texts(content.get("account_mappings"), "account_mappings"),
+        account_mappings=_texts(content, "account_mappings"),
     )
 
 
@@ -104,29 +102,21 @@ def _names(section: type[YNABConfig | GoCardlessConfig]) -> list[str]:
     return [setting.name for setting in fields(section)]
 
 
-def _section(value: object, name: str) -> dict[str, object]:
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise SyncError(f"{CONFIG_FILE} has something other than a list of names and values for {name}")
-    return {str(key): item for key, item in value.items()}
-
-
-def _texts(value: object, name: str) -> dict[str, str]:
-    """Read a section that holds only text, leaving out what is empty."""
+def _texts(content: dict[str, object], name: str) -> dict[str, str]:
+    """Read a table that holds only text."""
+    table = content.get(name, {})
+    if not isinstance(table, dict):
+        raise SyncError(f"{CONFIG_FILE} has something other than a table for {name}")
     texts = {}
-    for key, item in _section(value, name).items():
-        if item is None:
-            continue
-        if not isinstance(item, str):
-            # Not converted: YAML has already changed some, such as 0123 to 83. Nor shown, as it may be a credential.
+    for key, value in table.items():
+        if not isinstance(value, str):  # Not shown, as it may be a credential
             raise SyncError(f"{CONFIG_FILE} has a value for {key} in {name} that is not text. Put it in quotes.")
-        texts[key] = item
+        texts[str(key)] = value
     return texts
 
 
 def _date(value: object) -> date:
-    # Without quotes, which are easily left out by hand, YAML reads it as a date
+    # TOML has dates, but one in quotes is just as clear
     try:
         return date.fromisoformat(str(value)[:10])
     except ValueError:
@@ -134,25 +124,35 @@ def _date(value: object) -> date:
 
 
 def save_config(config: Config) -> None:
-    """Replace the configuration file in one step, readable only by the user."""
-    content = {
-        "ynab": _without_missing(config.ynab),
-        "gocardless": _without_missing(config.gocardless),
-        "sync_start_date": config.sync_start_date.isoformat(),
-        "account_mappings": config.account_mappings,
-    }
+    """Replace the configuration file in one step, readable only by the user. Keeps the comments in it."""
+    try:
+        document = tomlkit.parse(CONFIG_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        document = tomlkit.document()
+    document["sync_start_date"] = config.sync_start_date
+    _replace_table(document, "ynab", _without_missing(config.ynab))
+    _replace_table(document, "gocardless", _without_missing(config.gocardless))
+    _replace_table(document, "account_mappings", config.account_mappings)
+
     ensure_config_dir()
     target = CONFIG_FILE.resolve()  # Keep a symlinked config a symlink
     fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".config-")  # Created with mode 0600
     try:
-        with os.fdopen(fd, "w") as f:
-            yaml.safe_dump(content, f)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            tomlkit.dump(document, f)
             f.flush()
             os.fsync(f.fileno())
         Path(temporary).replace(target)
     except BaseException:
         Path(temporary).unlink()
         raise
+
+
+def _replace_table(document: tomlkit.TOMLDocument, name: str, content: dict[str, str]) -> None:
+    table = document.setdefault(name, tomlkit.table())
+    for key in set(table) - set(content):
+        del table[key]
+    table.update(content)
 
 
 def _without_missing(section: YNABConfig | GoCardlessConfig) -> dict[str, str]:

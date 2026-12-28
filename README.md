@@ -64,12 +64,12 @@ It exits with an error if any account could not be synced, so it can be used fro
 
 ## Security note
 These files are stored unencrypted on disk, readable only by your user:
-- `~/.ynab_sync/config.yaml` holds your API keys.
+- `~/.ynab_sync/config.toml` holds your API keys.
 - `~/.ynab_sync/transactions.db` holds the transactions that were imported, and when each account was last synced. Keep it: without it, sync starts again from your start date, cannot tell what your bank has changed, and may import some transactions again.
 
 ## FAQ
 ### Can I sync multiple banks?
-Not at the moment. You could probably manually swap out the needed entries in the config.yaml file to make it work.
+Not at the moment. You could probably manually swap out the needed entries in the config.toml file to make it work.
 
 ### What happens when my bank changes a transaction?
 - **It changes the date or amount:** the transaction is updated in YNAB, and keeps its category and memo. YNAB doesn't allow this for split transactions, so those are replaced, and you'll have to split them again.
@@ -98,8 +98,8 @@ Banks limit how often GoCardless can fetch each account, [to as few as four time
 ### Renewing API access
 Access to your bank expires, after 90 days by default, and `sync` will tell you when it has. Run `add-connection` again, and then `map-accounts`. In between, `sync` stops with an error, because it does not know the accounts of the new connection yet.
 
-### Upgrading from a version that duplicated transactions
-Syncing continues from where the old version left off. Duplicates that are already in YNAB have to be deleted by hand.
+### Upgrading from a version that used config.yaml
+Settings are now in `config.toml`, and the old file is not read. Run `configure`, `add-connection` and `map-accounts` again, and delete `config.yaml`, as it still holds your API keys.
 
 ## Development
 
