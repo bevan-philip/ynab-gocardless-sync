@@ -133,7 +133,7 @@ class SyncMachine(RuleBasedStateMachine):
         assert not self.run_sync().failures
         assert self.contents() == expected
 
-    # Replacing two splits does not survive a failure in between: the first looks deleted by the user
+    # The second failure in test_a_failed_sync_is_made_up_for needs two
     @precondition(lambda self: sum(self.has_outdated_split(p) for p in self.listed) <= 1)
     @rule(writes=st.integers(0, 4))
     def sync_again_after_a_failure(self, writes):
@@ -200,3 +200,38 @@ class SyncMachine(RuleBasedStateMachine):
 
 TestSync = SyncMachine.TestCase
 TestSync.settings = settings(max_examples=30, stateful_step_count=40, deadline=None)
+
+
+@pytest.fixture
+def machine():
+    machine = SyncMachine()
+    yield machine
+    machine.teardown()
+
+
+@pytest.mark.xfail(strict=True, reason="What YNAB did accept is not saved when a later request fails")
+@pytest.mark.parametrize("scenario", ["withdrawn, then restored", "split, then changed again"])
+def test_a_failed_sync_is_made_up_for(machine, scenario):
+    for position, amount in enumerate([-5000, -5000, 7500]):
+        machine.book(3, amount, position)
+    first, second, _ = machine.known
+    machine.sync()
+
+    if scenario == "withdrawn, then restored":
+        machine.withdraw_or_restore(first)
+        machine.withdraw_or_restore(second)
+        machine.writes_left = 1  # Deletes the first
+        assert machine.run_sync().failures
+        machine.writes_left = None
+        machine.withdraw_or_restore(first)
+    else:
+        for purchase in (first, second):
+            machine.split(purchase)
+            machine.change(purchase, 3, -6000)
+        machine.writes_left = 2  # Creates both replacements, and deletes the first
+        assert machine.run_sync().failures
+        machine.writes_left = None
+        machine.sync()
+        machine.change(first, 3, 7500)
+
+    machine.sync()
