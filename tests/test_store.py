@@ -15,7 +15,7 @@ from sqlalchemy.exc import OperationalError
 
 from tests.conftest import YNAB_A, YNAB_B, keep_files_in
 from ynab_sync.errors import SyncError
-from ynab_sync.ledger import ImportedTransaction
+from ynab_sync.ledger import ImportedTransaction, State
 from ynab_sync.store import TransactionStore
 
 TXN = ImportedTransaction("YNAB:-1000:2026-01-02:1", date(2026, 1, 2), -1000, "Shop", "id-1", "bank")
@@ -31,7 +31,7 @@ def contents(account=YNAB_A):
 
 
 def test_remembers_each_accounts_transactions():
-    other = replace(TXN, bank_id=None, removed=True)
+    other = replace(TXN, bank_id=None, state=State.REMOVED)
     TransactionStore().save(YNAB_A, [TXN])
     TransactionStore().save(YNAB_B, [other])
 
@@ -101,6 +101,25 @@ def test_upgrades_databases_from_before_alembic(database, version):
     assert contents() == [asdict(TXN)]  # And it can be opened again
 
 
+def test_upgrade_turns_the_flags_into_states(database):
+    database.parent.mkdir()
+    # By import_id, in an order that sorting by it would change
+    flags = {"4": (0, 0), "3": (0, 1), "2": (1, 0), "1": (1, 1)}
+    with closing(sqlite3.connect(database)) as db, db:
+        db.executescript(SECOND_VERSION)
+        db.executemany(
+            "INSERT INTO imported_transaction VALUES (?, ?, '2026-01-02', -1000, 'Shop', NULL, 'bank', ?, ?)",
+            [(YNAB_A, import_id, removed, replaced) for import_id, (removed, replaced) in flags.items()],
+        )
+
+    assert [(t.import_id, t.state) for t in TransactionStore().load(YNAB_A)] == [
+        ("4", State.LIVE),
+        ("3", State.SUPERSEDED),
+        ("2", State.REMOVED),
+        ("1", State.REMOVED),
+    ]
+
+
 def test_failed_upgrade_changes_nothing(database, monkeypatch):
     database.parent.mkdir()
     with closing(sqlite3.connect(database)) as db:
@@ -151,8 +170,7 @@ TRANSACTIONS = st.builds(
     payee=st.text(),
     bank_id=st.none() | st.text(),
     bank_account_id=st.text(),
-    removed=st.booleans(),
-    replaced=st.booleans(),
+    state=st.sampled_from(State),
 )
 
 

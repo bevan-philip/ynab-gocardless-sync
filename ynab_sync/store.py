@@ -36,8 +36,7 @@ class TransactionStore:
                     payee=row.payee,
                     bank_id=row.bank_id,
                     bank_account_id=row.bank_account_id,
-                    removed=row.removed,
-                    replaced=row.replaced,
+                    state=row.state,
                 )
                 for row in rows
             ]
@@ -55,8 +54,7 @@ class TransactionStore:
                         payee=txn.payee,
                         bank_id=txn.bank_id,
                         bank_account_id=txn.bank_account_id,
-                        removed=txn.removed,
-                        replaced=txn.replaced,
+                        state=txn.state,
                     )
                 )
 

@@ -32,14 +32,7 @@ class ImportedTransaction:
     payee: str
     bank_id: str | None
     bank_account_id: str  # The account that last listed it
-    removed: bool = False  # Kept, so that its import_id is not used again
-    replaced: bool = False  # By another import, so it is to be deleted from YNAB, if not removed yet
-
-    @property
-    def state(self) -> State:
-        if self.removed:
-            return State.REMOVED
-        return State.SUPERSEDED if self.replaced else State.LIVE
+    state: State = State.LIVE
 
     def update(self, txn: BankTransaction, bank_account_id: str) -> None:
         """Take over how the bank describes it now."""
@@ -53,12 +46,12 @@ class ImportedTransaction:
     def supersede(self) -> None:
         """Record that another import has taken its place in YNAB."""
         self._require(State.LIVE)
-        self.replaced = True
+        self.state = State.SUPERSEDED
 
     def remove(self) -> None:
         """Record that it is no longer in YNAB."""
         self._require(State.LIVE, State.SUPERSEDED)
-        self.removed = True
+        self.state = State.REMOVED
 
     def _require(self, *states: State) -> None:
         if self.state not in states:
