@@ -90,5 +90,12 @@ priv fn sync_stored(dir: str) -> SyncResult needs { Api, Progress, std.sys.Clock
 
 /// Opens a page in the user's browser, without waiting for the browser to close.
 priv fn open_link(url: str) needs { std.sys.Process } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let copy_instead = "Could not open a browser. Copy the link instead."
+    if !url.starts_with("https://") { fail SyncError.new(copy_instead) }
+    let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let shell = std.sys.command("/bin/sh")
+    for arg in ["-c", r#"command -v "$0" || exit 1; "$0" "$1" >/dev/null 2>&1 &"#, opener.clone(), url.clone()] { std.sys.arg(mut shell, arg) }
+    let ran = (try std.sys.run_batch([shell], 1)).ok()
+    if ran is .Some(outputs) && outputs[0].status is .Code { code: 0 } { return }
+    fail SyncError.new(copy_instead)
 }
