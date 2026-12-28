@@ -7,35 +7,158 @@ pub fn store_path(dir: str) -> str { std.path.join(dir, "transactions.db") }
 
 /// Creates the database if there is none, readable only by the user. SQLite would let others read it.
 pub fn create_store(dir: str) needs { std.sys.Fs } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    ensure_private_dir(dir)?
+    try {
+        restrict(store_path(dir))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SyncError.new("Could not create ${store_path(dir)}: ${kind.message()}"),
+    }
 }
 
-/// Gets an open database ready for use, bringing it up to date in one transaction.
+/// What makes up the database. Never change a migration that was released: add another.
+const MIGRATIONS: [sql.Migration; 1] = [
+    sql.Migration { version: 1, name: "create the tables", up: """
+        CREATE TABLE imported_transaction (
+            ynab_account_id TEXT NOT NULL,
+            import_id TEXT NOT NULL,
+            date TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            payee TEXT NOT NULL,
+            bank_id TEXT,
+            bank_account_id TEXT NOT NULL,
+            state TEXT NOT NULL,
+            PRIMARY KEY (ynab_account_id, import_id)
+        ) STRICT;
+        CREATE TABLE account_sync (
+            ynab_account_id TEXT NOT NULL,
+            start_date TEXT NOT NULL,
+            last_sync TEXT NOT NULL,
+            PRIMARY KEY (ynab_account_id)
+        ) STRICT;
+        """ },
+]
+
+/// Gets an open database ready for use, applying the migrations that it does not have yet.
 pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    try {
+        // Forgetting an import after a power cut could mean importing it again. This also keeps
+        // everything in a single file between syncs.
+        sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        let _ = sql.migrate(MIGRATIONS)?
+        // It ignores migrations that it does not know
+        if sql"SELECT max(version) FROM schema_migrations".scalar<i64>()? > MIGRATIONS[MIGRATIONS.len() - 1].version {
+            fail SyncError.new("transactions.db was written by a newer version of this app")
+        }
+    } catch {
+        SyncError { message, .. } => fail SyncError.new(message),
+        e => fail store_error(e),
+    }
 }
 
 /// Does not say which statement failed: its values are the user's transactions.
 priv fn store_error(e: sql.Error) -> SyncError {
-    SyncError.new("Could not use transactions.db")
+    let reason = match e {
+        .Busy | .Timeout => "another program is using it",
+        .Connection | .Internal => "it could not be read or written",
+        .Decode => "it holds something unexpected",
+        _ => "$e",
+    }
+    SyncError.new("Could not use transactions.db: $reason")
+}
+
+@derive(sql.Row)
+priv struct ImportedRow {
+    import_id: str
+    date: str
+    amount: i64
+    payee: str
+    bank_id: Option<str>
+    bank_account_id: str
+    state: str
 }
 
 /// Gets everything imported into an account, oldest import first.
 pub fn load_imported(ynab_account_id: str) -> Vec<Imported> needs { sql.Db } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    try {
+        let rows = sql"
+            SELECT import_id, date, amount, payee, bank_id, bank_account_id, state
+            FROM imported_transaction WHERE ynab_account_id = $ynab_account_id ORDER BY rowid
+        ".query_as<ImportedRow>()?
+        let imported: Vec<Imported> = []
+        for row in rows { imported.push(to_imported(row)?) }
+        imported
+    } catch {
+        e => fail store_error(e),
+    }
+}
+
+priv fn to_imported(row: ImportedRow) -> Imported fails { sql.Error } {
+    let state: State = match row.state {
+        "live" => .Live,
+        "superseded" => .Superseded,
+        "removed" => .Removed,
+        _ => fail sql.Error.Decode,
+    }
+    let .Some(date) = date_prefix(row.date) else { fail sql.Error.Decode }
+    let seen = BankTransaction { date, amount: row.amount, payee: row.payee.clone(), bank_id: row.bank_id.clone() }
+    Imported { import_id: row.import_id.clone(), seen, bank_account_id: row.bank_account_id.clone(), state }
+}
+
+priv fn state_text(state: State) -> str {
+    match state {
+        .Live => "live",
+        .Superseded => "superseded",
+        .Removed => "removed",
+    }
 }
 
 /// Adds or updates an account's transactions, all or none of them.
 pub fn save_imported(ynab_account_id: str, imported: Vec<Imported>) needs { sql.Db } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    try {
+        sql.tx_write({ mut tx =>
+            for known in imported {
+                let _ = tx.exec(sql"
+                    INSERT INTO imported_transaction
+                        (ynab_account_id, import_id, date, amount, payee, bank_id, bank_account_id, state)
+                    VALUES (
+                        $ynab_account_id, ${known.import_id}, ${"${known.seen.date}"}, ${known.seen.amount},
+                        ${known.seen.payee}, ${known.seen.bank_id}, ${known.bank_account_id}, ${state_text(known.state)}
+                    )
+                    ON CONFLICT (ynab_account_id, import_id) DO UPDATE SET
+                        date = excluded.date, amount = excluded.amount, payee = excluded.payee,
+                        bank_id = excluded.bank_id, bank_account_id = excluded.bank_account_id, state = excluded.state
+                ")?
+            }
+        })?
+    } catch {
+        e => fail store_error(e),
+    }
 }
 
 /// Gets when an account was last synced, or `None` if that was never, or with another start date.
 pub fn last_sync(ynab_account_id: str, start_date: std.time.Date) -> Option<std.time.Date> needs { sql.Db } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    try {
+        let day = sql"
+            SELECT last_sync FROM account_sync WHERE ynab_account_id = $ynab_account_id AND start_date = ${"$start_date"}
+        ".scalar_opt<str>()?
+        match day {
+            .Some(text) => date_prefix(text),
+            .None => .None,
+        }
+    } catch {
+        e => fail store_error(e),
+    }
 }
 
 /// Remembers that an account was synced on a day.
 pub fn record_sync(ynab_account_id: str, start_date: std.time.Date, day: std.time.Date) needs { sql.Db } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    try {
+        let _ = sql"
+            INSERT INTO account_sync (ynab_account_id, start_date, last_sync) VALUES ($ynab_account_id, ${"$start_date"}, ${"$day"})
+            ON CONFLICT (ynab_account_id) DO UPDATE SET start_date = excluded.start_date, last_sync = excluded.last_sync
+        ".exec()?
+    } catch {
+        e => fail store_error(e),
+    }
 }
