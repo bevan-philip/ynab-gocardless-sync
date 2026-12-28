@@ -76,6 +76,8 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
                     ) from e
                 result.failures.append(f"{bank_account_id}: {e.message}")
                 continue
+            if imported is None:
+                imported = SyncResult()
             result.added += imported.added
             result.duplicates += imported.duplicates
             result.updated += imported.updated
@@ -114,7 +116,8 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
     bank_account_id: str,
     ynab_account_id: str,
     since: date,
-) -> SyncResult:
+) -> SyncResult | None:
+    """Sync one account. Returns None if the bank listed nothing for it."""
     try:
         account_id = UUID(ynab_account_id)
     except ValueError:
@@ -123,7 +126,7 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
         ) from None
     booked = read_bank_transactions(gocardless.get_booked_transactions(bank_account_id, date_from=since), currency)
     if not booked:
-        return SyncResult()  # Even if there were some before: too much to delete on the strength of nothing
+        return None  # Even if there were some before: too much to delete on the strength of nothing
 
     imported = store.load(ynab_account_id)
     changes = reconcile(imported, booked, bank_account_id, since)

@@ -4,8 +4,17 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from enum import StrEnum
 
 from .transactions import BankTransaction
+
+
+class State(StrEnum):
+    """Where an imported transaction is in its life. It only ever moves down this list."""
+
+    LIVE = "live"  # In YNAB because the bank lists it
+    SUPERSEDED = "superseded"  # Replaced by another import, but still to be deleted from YNAB
+    REMOVED = "removed"  # Kept, so that its import_id is not used again
 
 
 @dataclass(eq=False)
@@ -26,6 +35,12 @@ class ImportedTransaction:
     removed: bool = False  # Kept, so that its import_id is not used again
     replaced: bool = False  # By another import, so it is to be deleted from YNAB, if not removed yet
 
+    @property
+    def state(self) -> State:
+        if self.removed:
+            return State.REMOVED
+        return State.SUPERSEDED if self.replaced else State.LIVE
+
     def update(self, txn: BankTransaction, bank_account_id: str) -> None:
         """Take over how the bank describes it now."""
         self.date = txn.date
@@ -33,6 +48,14 @@ class ImportedTransaction:
         self.payee = txn.payee
         self.bank_id = txn.bank_id
         self.bank_account_id = bank_account_id
+
+    def supersede(self) -> None:
+        """Record that another import has taken its place in YNAB."""
+        self.replaced = True
+
+    def remove(self) -> None:
+        """Record that it is no longer in YNAB."""
+        self.removed = True
 
 
 @dataclass
