@@ -6,6 +6,7 @@ published schemas.
 """
 
 import json
+import ssl
 from collections import Counter
 from pathlib import Path
 
@@ -56,6 +57,8 @@ def reply(status, name, body):
 def gocardless_error(status, summary, detail, **fields):
     return status, {"summary": summary, "detail": detail, "status_code": status, **fields}
 
+
+SSL_CONTEXT = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 BANK_A = "11111111-0000-4000-8000-000000000000"
 BANK_B = "22222222-0000-4000-8000-000000000000"
@@ -258,9 +261,8 @@ def ynab():
     return FakeYNAB()
 
 
-@pytest.fixture(autouse=True)
-def network(monkeypatch, gocardless, ynab):
-    """Route all HTTP to the fakes; an unexpected host is a KeyError."""
+def route_http(monkeypatch, gocardless, ynab):
+    """Send all HTTP to the fakes; an unexpected host is a KeyError."""
     hosts = {"bankaccountdata.gocardless.com": gocardless, "api.ynab.com": ynab}
 
     def handle(self, request):
@@ -268,13 +270,24 @@ def network(monkeypatch, gocardless, ynab):
         return hosts[request.url.host](request)
 
     monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", handle)
+    # Never used, but each client would spend most of a sync loading certificates into its own
+    monkeypatch.setattr(ssl, "create_default_context", lambda *args, **kwargs: SSL_CONTEXT)
+
+
+def keep_files_in(monkeypatch, directory):
+    """Keep the real ~/.ynab_sync out of reach."""
+    monkeypatch.setattr(config, "CONFIG_DIR", directory / ".ynab_sync")
+    monkeypatch.setattr(config, "CONFIG_FILE", directory / ".ynab_sync" / "config.yaml")
+
+
+@pytest.fixture(autouse=True)
+def network(monkeypatch, gocardless, ynab):
+    route_http(monkeypatch, gocardless, ynab)
 
 
 @pytest.fixture(autouse=True)
 def config_file(monkeypatch, tmp_path):
-    """Keep the real ~/.ynab_sync out of reach."""
-    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path / ".ynab_sync")
-    monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / ".ynab_sync" / "config.yaml")
+    keep_files_in(monkeypatch, tmp_path)
     return config.CONFIG_FILE
 
 

@@ -114,6 +114,8 @@ uv run pytest
 uv build
 ```
 
+Some tests use [Hypothesis](https://hypothesis.readthedocs.io/en/latest/) to try random examples, so they can find a new failure in code that has not changed. It shows the simplest example it can find, and tries it again on the next run. On GitHub Actions the examples are the same each time.
+
 After a successful push to `main`, download the wheel and source archive from the `ynab-chase-sync` artifact on the workflow run's summary page.
 
 The API clients in `ynab_sync/ynab_api` and `ynab_sync/gocardless_api` are generated from the schemas in `schema/`. To update them, replace a schema with the current one from [YNAB](https://api.ynab.com) or [GoCardless](https://bankaccountdata.gocardless.com/api/v2/swagger.json), and run:

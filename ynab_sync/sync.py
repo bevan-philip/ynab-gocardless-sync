@@ -128,20 +128,29 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
     imported = store.load(ynab_account_id)
     changes = reconcile(imported, booked, bank_account_id, since)
     existing = {}
-    if changes.withdrawn or changes.changed:
+    replaced = [txn for txn in imported if txn.replaced and not txn.removed]  # But a failure left it in YNAB
+    if changes.withdrawn or changes.changed or replaced:
         existing = ynab.get_transactions(plan_id, ynab_account_id, since - USER_MOVED)
     updates, splits = _plan_updates(changes.changed, existing, bank_account_id)
+    replaced += [known for known, _ in splits]
     new = changes.new + number([txn for _, txn in splits], imported + changes.new, bank_account_id)
 
-    # Nothing is saved until YNAB has it all. After a failure, the next sync
-    # works out the same changes, and each of them is safe to repeat. Splits go
-    # last: once one is gone from YNAB, it looks as if the user had deleted it.
-    created = _create(ynab, plan_id, account_id, new)
-    if updates:
-        ynab.update_transactions(plan_id, updates)
-    deleted = _delete(ynab, plan_id, existing, changes.withdrawn)
-    _delete(ynab, plan_id, existing, [known for known, _ in splits])
-    store.save(ynab_account_id, imported + new)
+    # Each step is only recorded once YNAB has accepted it. If one fails, those
+    # before it are still saved: the bank may list something else by the next
+    # sync, which has to start from what is in YNAB.
+    try:
+        created = _create(ynab, plan_id, account_id, new)
+        imported += new
+        for known in replaced:
+            known.replaced = True
+        if updates:
+            ynab.update_transactions(plan_id, [update for _, _, update in updates])
+        for known, txn, _ in updates:
+            known.update(txn, bank_account_id)
+        deleted = _delete(ynab, plan_id, existing, changes.withdrawn)
+        _delete(ynab, plan_id, existing, replaced)
+    finally:
+        store.save(ynab_account_id, imported)
 
     return SyncResult(
         added=created.added,
@@ -155,8 +164,14 @@ def _plan_updates(
     changed: list[tuple[ImportedTransaction, BankTransaction]],
     existing: dict[str, ExistingTransaction],
     bank_account_id: str,
-) -> tuple[list[TransactionUpdate], list[tuple[ImportedTransaction, BankTransaction]]]:
-    """Sort changed transactions into those YNAB can update, and splits, which have to be replaced."""
+) -> tuple[
+    list[tuple[ImportedTransaction, BankTransaction, TransactionUpdate]],
+    list[tuple[ImportedTransaction, BankTransaction]],
+]:
+    """Sort changed transactions into those YNAB can update, and splits, which have to be replaced.
+
+    Takes over the change right away for those that need nothing done in YNAB.
+    """
     updates = []
     splits = []
     for known, txn in changed:
@@ -171,14 +186,14 @@ def _plan_updates(
             splits.append((known, txn))
             continue
         elif found:  # Otherwise the user has deleted it
-            updates.append(
-                TransactionUpdate(
-                    transaction=found,
-                    # Only what the bank changed, as the user may have changed the other
-                    date=txn.date if txn.date != known.date else None,
-                    amount=txn.amount if txn.amount != known.amount else None,
-                )
+            update = TransactionUpdate(
+                transaction=found,
+                # Only what the bank changed, as the user may have changed the other
+                date=txn.date if txn.date != known.date else None,
+                amount=txn.amount if txn.amount != known.amount else None,
             )
+            updates.append((known, txn, update))
+            continue
         known.update(txn, bank_account_id)
     return updates, splits
 

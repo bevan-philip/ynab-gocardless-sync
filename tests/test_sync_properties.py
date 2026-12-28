@@ -1,0 +1,240 @@
+"""Syncs a bank account whose transactions change at random, and compares YNAB with what it should then hold."""
+
+import tempfile
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+from typing import override
+
+import pytest
+from hypothesis import settings
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, precondition, rule
+
+from tests.conftest import BANK_A, BANK_NEW, YNAB_A, FakeGoCardless, FakeYNAB, booked, keep_files_in, route_http
+from ynab_sync.sync import sync_transactions
+
+# Few enough that transactions often look the same, and all within the lookback
+DAYS_AGO = st.integers(0, 9)
+AMOUNTS = st.sampled_from([-5000, -6000, 7500])
+
+
+@dataclass(eq=False)
+class Purchase:
+    """A transaction as the bank has it now, and whether the user deleted it from YNAB."""
+
+    id: str  # Also its payee, to find it in YNAB
+    date: str
+    amount: int
+    deleted: bool = False
+
+
+def one_of(purchases):
+    """Draw from the machine's purchases, in a rule that only runs when there are any."""
+    return st.runner().flatmap(lambda machine: st.sampled_from(purchases(machine)))
+
+
+class SyncMachine(RuleBasedStateMachine):
+    def __init__(self):
+        super().__init__()
+        # Not the fixtures, which are shared by all the runs of a test
+        self.monkeypatch = pytest.MonkeyPatch()
+        self.directory = tempfile.TemporaryDirectory()
+        self.today = date.today()
+        self.gocardless = FakeGoCardless()
+        self.ynab = FakeYNAB()
+        self.writes_left = None  # Until YNAB starts to fail
+        self.bank_account = BANK_A
+        self.known = []
+        self.listed = []  # By the bank, in its order
+
+        keep_files_in(self.monkeypatch, Path(self.directory.name))
+        route_http(self.monkeypatch, self.gocardless, self.unreliable_ynab)
+        self.config = {
+            "sync_start_date": self.day(30),
+            "ynab": {"api_key": "ynab-key", "budget_id": "plan-1"},
+            "gocardless": {"secret_id": "id", "secret_key": "key"},
+            "account_mappings": {BANK_A: YNAB_A},
+            "account_last_sync": {},
+        }
+
+    @override
+    def teardown(self):
+        self.monkeypatch.undo()
+        self.directory.cleanup()
+
+    def day(self, days_ago):
+        return (self.today - timedelta(days=days_ago)).isoformat()
+
+    def unreliable_ynab(self, request):
+        if request.method != "GET" and self.writes_left is not None:
+            if not self.writes_left:
+                return FakeYNAB.error(429, "Try again later")
+            self.writes_left -= 1
+        return self.ynab(request)
+
+    def row(self, purchase):
+        """Get its row in YNAB, if it has one. A failed sync can leave the one it replaces, too."""
+        rows = [r for r in self.ynab.rows if r["payee_name"] == purchase.id and not r["deleted"]]
+        return rows[-1] if rows else None
+
+    # What the bank does
+
+    @rule(days_ago=DAYS_AGO, amount=AMOUNTS, position=st.integers(0, 5))
+    def book(self, days_ago, amount, position):
+        purchase = Purchase(f"purchase-{len(self.known)}", self.day(days_ago), amount)
+        self.known.append(purchase)
+        self.listed.insert(position, purchase)
+
+    @precondition(lambda self: self.listed)
+    @rule(purchase=one_of(lambda self: self.listed), days_ago=DAYS_AGO, amount=AMOUNTS)
+    def change(self, purchase, days_ago, amount):
+        purchase.date, purchase.amount = self.day(days_ago), amount
+
+    @precondition(lambda self: self.known)
+    @rule(purchase=one_of(lambda self: self.known))
+    def withdraw_or_restore(self, purchase):
+        if purchase in self.listed:
+            self.listed.remove(purchase)
+        else:
+            self.listed.append(purchase)
+
+    # What the user does in YNAB
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()), memo=st.sampled_from(["Lunch", "Gift"]))
+    def annotate(self, purchase, memo):
+        self.row(purchase)["memo"] = memo
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()))
+    def split(self, purchase):
+        row = self.row(purchase)
+        part = {"transaction_id": row["id"], "amount": 0, "deleted": False}
+        row["subtransactions"] = [{**part, "id": "s0"}, {**part, "id": "s1"}]
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()))
+    def reconcile(self, purchase):
+        self.row(purchase)["cleared"] = "reconciled"
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()))
+    def delete(self, purchase):
+        self.ynab.delete(self.row(purchase)["id"])
+        purchase.deleted = True
+
+    # Syncing
+
+    @rule()
+    def sync(self):
+        expected = self.expected()
+        assert not self.run_sync().failures
+        assert self.contents() == expected
+        if self.listed:
+            assert self.ynab.amounts().total() == len(expected), "Something is in YNAB more than once"
+
+    # Whether a deleted one counts as new, should it come back, depends on how far the sync gets
+    @precondition(lambda self: not any(p.deleted and p not in self.listed for p in self.known))
+    @rule(writes=st.integers(0, 4))
+    def sync_with_failure(self, writes):
+        self.writes_left = writes
+        self.run_sync()
+        self.writes_left = None
+
+    @precondition(lambda self: self.listed)
+    @rule()
+    def reconnect(self):
+        """Get a new account id for the same bank account."""
+        self.sync()
+        self.bank_account = BANK_NEW if self.bank_account == BANK_A else BANK_A
+        self.config["account_mappings"] = {self.bank_account: YNAB_A}
+        self.sync()
+
+    def run_sync(self):
+        self.gocardless.accounts = {
+            self.bank_account: [
+                booked(p.date, f"{p.amount / 1000:.2f}", transactionId=p.id, creditorName=p.id, debtorName=p.id)
+                for p in self.listed
+            ]
+        }
+        return sync_transactions(self.config)
+
+    def has_outdated_split(self, purchase):
+        """Whether it is a split that a sync has to replace, because YNAB cannot change those."""
+        row = self.row(purchase)
+        return (
+            row is not None
+            and bool(row.get("subtransactions"))
+            and row["cleared"] != "reconciled"
+            and (row["date"], row["amount"]) != (purchase.date, purchase.amount)
+        )
+
+    def in_ynab(self):
+        return [p for p in self.known if self.row(p)]
+
+    def contents(self):
+        """Get the date, amount and memo of everything in YNAB."""
+        rows = {p.id: self.row(p) for p in self.in_ynab()}
+        return {name: (row["date"], row["amount"], row.get("memo")) for name, row in rows.items()}
+
+    def expected(self):
+        """Work out what YNAB should hold after a sync. To be called right before one."""
+        expected = self.contents()
+        if not self.listed:
+            return expected
+        for purchase in self.known:
+            row = self.row(purchase) or {}
+            if row.get("cleared") == "reconciled":
+                continue
+            if purchase not in self.listed:
+                expected.pop(purchase.id, None)
+                purchase.deleted = False  # Should it come back, it is a new one
+            elif not purchase.deleted:
+                memo = None if self.has_outdated_split(purchase) else row.get("memo")
+                expected[purchase.id] = (purchase.date, purchase.amount, memo)
+        return expected
+
+
+TestSync = SyncMachine.TestCase
+TestSync.settings = settings(max_examples=30, stateful_step_count=40, deadline=None)
+
+
+@pytest.fixture
+def machine():
+    machine = SyncMachine()
+    yield machine
+    machine.teardown()
+
+
+def test_a_failed_sync_is_made_up_for(machine):
+    """The machine finds these too, but not in every run."""
+    for position in range(4):
+        machine.book(3, -5000, position)
+    withdrawn, also_withdrawn, *splits = machine.known
+    machine.sync()
+
+    machine.withdraw_or_restore(withdrawn)
+    machine.withdraw_or_restore(also_withdrawn)
+    machine.sync_with_failure(1)  # Deletes the first
+    machine.withdraw_or_restore(withdrawn)
+    machine.sync()
+
+    for purchase in splits:
+        machine.split(purchase)
+        machine.change(purchase, 3, -6000)
+    machine.sync_with_failure(2)  # Creates both replacements, and deletes the first
+    machine.change(splits[0], 3, 7500)
+    machine.sync()
+
+
+def test_a_failed_replacement_is_finished_on_the_first_day_asked_for(machine):
+    """What the bank no longer lists on that day is not deleted, but this has to be."""
+    machine.config["sync_start_date"] = machine.day(3)
+    machine.book(3, -5000, 0)
+    machine.sync()
+
+    machine.split(machine.known[0])
+    machine.change(machine.known[0], 3, -6000)
+    machine.sync_with_failure(1)  # Creates the replacement
+    machine.sync()
