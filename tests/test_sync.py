@@ -1,5 +1,7 @@
 from datetime import date, timedelta
 
+import pytest
+
 from tests.conftest import BANK_A, BANK_B, YNAB_A, YNAB_B, booked, gocardless_error
 
 TODAY = date.today().isoformat()
@@ -40,6 +42,148 @@ def test_syncing_again_adds_nothing(run, write_config, gocardless, ynab):
 
     assert "Added 0 transactions to YNAB (2 were already there)" in result.output
     assert ynab.amounts() == {-5000: 2}
+
+
+def test_payees_stay_right_when_the_bank_adds_a_twin(run, write_config, gocardless, ynab):
+    write_config()
+    cafe, bakery = (booked(TODAY, "-5.00", creditorName=name) for name in ("Cafe", "Bakery"))
+    gocardless.accounts[BANK_A] = [cafe]
+    run("sync")
+
+    gocardless.accounts[BANK_A] = [bakery, cafe]
+    run("sync")
+
+    assert [r["payee_name"] for r in ynab.rows] == ["Cafe", "Bakery"]
+
+
+def test_adopts_what_was_imported_before_there_was_a_database(run, write_config, config_file, gocardless, ynab):
+    write_config()
+    gocardless.accounts[BANK_A] = [booked(TODAY, "-5.00"), booked(TODAY, "-5.00")]
+    run("sync")
+    (config_file.parent / "transactions.db").unlink()
+
+    result = run("sync")
+
+    assert "Added 0 transactions to YNAB (2 were already there)" in result.output
+    gocardless.accounts[BANK_A].append(booked(TODAY, "-5.00"))
+    run("sync")
+    assert ynab.amounts() == {-5000: 3}
+
+
+@pytest.fixture
+def imported(run, write_config, gocardless):
+    """Two transactions that the bank listed and a sync imported."""
+    write_config(sync_start_date=days_ago(10))
+    transactions = [booked(days_ago(3), "-5.00", transactionId="1"), booked(days_ago(3), "-1.00")]
+    gocardless.accounts[BANK_A] = transactions.copy()
+    run("sync")
+    return transactions
+
+
+def test_deletes_what_the_bank_withdrew(imported, run, gocardless, ynab):
+    gocardless.accounts[BANK_A] = imported[1:]
+    assert "Deleted 1 transactions" in run("sync").output
+    assert ynab.amounts() == {-1000: 1}
+    assert "Deleted" not in run("sync").output
+
+    gocardless.accounts[BANK_A] = imported
+    run("sync")
+    assert ynab.amounts() == {-5000: 1, -1000: 1}
+
+
+def test_updates_what_the_bank_changed_and_keeps_the_rest(imported, run, gocardless, ynab):
+    ynab.rows[0] |= {"memo": "Lunch", "approved": True, "date": days_ago(4)}
+    before = dict(ynab.rows[0])
+    gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
+
+    result = run("sync")
+
+    assert "Updated 1 transactions" in result.output and "Added 0" in result.output
+    assert ynab.rows[0] == {**before, "amount": -6000}  # Not the date, which the user chose
+
+    gocardless.accounts[BANK_A] = [booked(days_ago(2), "-6.00", transactionId="1"), imported[1]]
+    run("sync")
+    assert ynab.rows[0] == {**before, "amount": -6000, "date": days_ago(2)}
+    assert "Updated" not in run("sync").output
+    assert ynab.amounts() == {-6000: 1, -1000: 1}
+
+    gocardless.accounts[BANK_A] = imported[1:]
+    run("sync")
+    assert ynab.amounts() == {-1000: 1}
+
+
+def test_changes_to_reconciled_transactions_are_only_reported(imported, run, gocardless, ynab):
+    ynab.rows[0]["cleared"] = "reconciled"
+    gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
+
+    assert "(-5.00) to" in run("sync").output
+    assert "Please check it" not in run("sync").output
+
+    assert ynab.amounts() == {-5000: 1, -1000: 1}
+
+
+def test_changes_do_not_bring_back_what_the_user_deleted(imported, run, gocardless, ynab):
+    ynab.delete("t0")
+    gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
+
+    run("sync")
+
+    assert ynab.amounts() == {-1000: 1}
+
+
+@pytest.mark.parametrize("failure", [None, YNAB_A, "DELETE"])
+def test_changed_splits_are_replaced(imported, run, gocardless, ynab, failure):
+    part = {"transaction_id": "t0", "amount": -2500, "deleted": False}
+    ynab.rows[0]["subtransactions"] = [{**part, "id": "s0"}, {**part, "id": "s1"}]
+    gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
+    if failure:
+        ynab.errors[failure] = 429
+        assert run("sync").exit_code == 1
+        ynab.errors.clear()
+
+    assert "Please split it again" in run("sync").output
+    run("sync")
+
+    assert ynab.amounts() == {-6000: 1, -1000: 1}
+
+
+def test_a_failed_replacement_is_repeated(imported, run, gocardless, ynab):
+    gocardless.accounts[BANK_A] = [booked(days_ago(2), "-5.00"), imported[1]]
+    ynab.errors[YNAB_A] = 429
+    assert run("sync").exit_code == 1
+
+    ynab.errors.clear()
+    assert run("sync").exit_code == 0
+
+    assert ynab.amounts() == {-5000: 1, -1000: 1}
+
+
+def test_accepts_that_the_user_deleted_it_first(imported, run, gocardless, ynab):
+    gocardless.accounts[BANK_A] = imported[1:]
+    ynab.delete("t0")
+
+    result = run("sync")
+
+    assert result.exit_code == 0, result.output
+    assert ynab.amounts() == {-1000: 1}
+
+
+def test_keeps_and_reports_reconciled_transactions(imported, run, gocardless, ynab):
+    gocardless.accounts[BANK_A] = imported[1:]
+    ynab.rows[0]["cleared"] = "reconciled"
+
+    result = run("sync")
+
+    assert "no longer lists 'Shop'" in result.output and "(-5.00)" in result.output
+    assert ynab.amounts() == {-5000: 1, -1000: 1}
+
+
+def test_an_empty_list_deletes_nothing(imported, run, gocardless, ynab):
+    gocardless.accounts[BANK_A] = []
+
+    run("sync")
+
+    assert ynab.amounts() == {-5000: 1, -1000: 1}
 
 
 def test_retry_after_partial_failure_does_not_duplicate(run, write_config, read_config, gocardless, ynab):

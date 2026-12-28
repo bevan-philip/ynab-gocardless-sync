@@ -245,6 +245,10 @@ def sync() -> None:
 
     result = sync_transactions(config)
     click.echo(f"Added {result.added} transactions to YNAB ({result.duplicates} were already there).")
+    if result.updated:
+        click.echo(f"Updated {result.updated} transactions that the bank changed.")
+    if result.deleted:
+        click.echo(f"Deleted {result.deleted} transactions that the bank no longer lists.")
     if result.failures:
         raise SyncError("Some accounts were not synced:\n" + "\n".join(result.failures))
 
