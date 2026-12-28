@@ -56,16 +56,32 @@ To sync transactions:
 uv run ynab-sync sync
 ```
 
-It is safe to run this as often as you like: transactions that are already in YNAB are skipped. Each sync also looks back 14 days, for transactions that the bank added late.
+It is safe to run this as often as you like: transactions that are already in YNAB are skipped.
+
+Each sync also looks back 14 days, and corrects YNAB if your bank has added, changed or removed transactions since. See [what happens when my bank changes a transaction](#what-happens-when-my-bank-changes-a-transaction).
 
 It exits with an error if any account could not be synced, so it can be used from a scheduler such as cron.
 
 ## Security note
-Your API keys are stored unencrypted on disk at `~/.ynab_sync/config.yaml`, readable only by your user.
+These files are stored unencrypted on disk, readable only by your user:
+- `~/.ynab_sync/config.yaml` holds your API keys.
+- `~/.ynab_sync/transactions.db` holds the transactions that were imported. Keep it: without it, sync cannot tell what your bank has changed, and may import some recent transactions again.
 
 ## FAQ
 ### Can I sync multiple banks?
 Not at the moment. You could probably manually swap out the needed entries in the config.yaml file to make it work.
+
+### What happens when my bank changes a transaction?
+- **It changes the date or amount:** the transaction is updated in YNAB, and keeps its category and memo. YNAB doesn't allow this for split transactions, so those are replaced, and you'll have to split them again.
+- **It removes the transaction:** it is deleted from YNAB.
+- **The transaction is reconciled or a transfer:** it is left alone, and sync tells you once what the bank changed, or each time while the bank no longer lists it. You'll have to correct it yourself.
+
+If your bank gives a transaction a new ID, or doesn't use IDs and changes its details, it is deleted and imported again, without its category and memo.
+
+Transactions that you delete in YNAB are not imported again.
+
+### Why is a recent transaction missing?
+Pending transactions are not imported. They appear once your bank has booked them.
 
 ### Using Chase Bank UK
 - Chase Bank UK is the one bank this tool has been actually tested on.
