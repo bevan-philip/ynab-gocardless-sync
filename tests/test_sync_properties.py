@@ -79,7 +79,9 @@ class SyncMachine(RuleBasedStateMachine):
         self.config = Config(
             sync_start_date=self.today - timedelta(days=30),
             ynab=YNABConfig(api_key="ynab-key", budget_id="plan-1"),
-            gocardless=GoCardlessConfig(secret_id="id", secret_key="key", requisition_id=REQUISITION),
+            gocardless=GoCardlessConfig(
+                secret_id="id", secret_key="key", requisition_id=REQUISITION, mapped_requisition_id=REQUISITION
+            ),
             account_mappings={BANK_A: YNAB_A},
         )
 

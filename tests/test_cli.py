@@ -215,9 +215,8 @@ def test_map_accounts_drops_accounts_of_the_previous_connection(run, write_confi
     assert read_config()["account_mappings"] == {BANK_NEW: YNAB_A}
 
 
-@pytest.mark.parametrize("mapped", [{}, {"mapped_requisition_id": REQUISITION}])  # Older versions did not save it
-def test_sync_waits_until_the_accounts_of_a_new_connection_are_mapped(run, write_config, gocardless, ynab, mapped):
-    write_config(gocardless=mapped)
+def test_sync_waits_until_the_accounts_of_a_new_connection_are_mapped(run, write_config, gocardless, ynab):
+    write_config()
     gocardless.accounts = {BANK_A: [booked(TODAY, "-5.00")]}
     assert run("sync").exit_code == 0
 

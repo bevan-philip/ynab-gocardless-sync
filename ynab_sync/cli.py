@@ -129,8 +129,6 @@ def add_connection() -> None:
     # Only now is there something to replace the old connection with. The
     # mappings stay until map-accounts knows which accounts the new one covers,
     # but sync refuses to use them for it.
-    if config.account_mappings and not config.gocardless.mapped_requisition_id:
-        config.gocardless.mapped_requisition_id = config.gocardless.requisition_id
     config.gocardless.institution_id = institution.id
     config.gocardless.requisition_id = str(requisition.id)
     save_config(config)

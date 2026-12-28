@@ -312,6 +312,7 @@ def write_config(config_file):
                 "secret_id": "id",
                 "secret_key": "key",
                 "requisition_id": REQUISITION,
+                "mapped_requisition_id": REQUISITION,
                 **gocardless_overrides,
             },
             "account_mappings": {BANK_A: YNAB_A},

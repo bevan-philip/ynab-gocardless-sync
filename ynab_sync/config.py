@@ -33,7 +33,7 @@ class GoCardlessConfig:
     secret_key: str | None = field(default=None, repr=False)
     institution_id: str | None = None
     requisition_id: str | None = None  # The bank connection
-    mapped_requisition_id: str | None = None  # The one that account_mappings is for; older versions did not save it
+    mapped_requisition_id: str | None = None  # The one that account_mappings is for
 
     def credentials(self) -> tuple[str, str]:
         """Get the secret ID and secret key, or raise SyncError."""
@@ -62,8 +62,7 @@ class Config:
         connection = self.gocardless.connection()
         if not self.account_mappings:
             raise SyncError("No account mappings found. Please run 'ynab-sync map-accounts' first.")
-        mapped_for = self.gocardless.mapped_requisition_id
-        if mapped_for and mapped_for != connection:  # If it was not saved, there is no telling
+        if self.gocardless.mapped_requisition_id != connection:
             raise SyncError(
                 "Your account mappings are for an earlier bank connection. "
                 "Please run 'ynab-sync map-accounts' to map the accounts of the new one."
