@@ -79,25 +79,202 @@ pub fn App.start() -> (App, Job) {
 /// Reacts to the user. Returns the job to do, if there is one.
 pub fn App.on(mut a: App, msg: Msg) -> Option<Job> {
     match msg {
+        .Poll => .None,
         .Go(tab) => {
             a.tab = tab
+            a.open_picker = .None
             .None
         }
-        .SyncNow => {
-            if a.busy { return .None }
-            a.busy = true
-            .Some(.Sync)
+        .DismissError => {
+            a.error = ""
+            .None
         }
-        _ => .None,
+        .Edit { field, text } => {
+            a.edit(field, text)
+            .None
+        }
+        .Toggle(picker) => {
+            a.open_picker = if a.open_picker == .Some(picker) { .None } else { .Some(picker) }
+            .None
+        }
+        .Pick { picker, option } => {
+            a.pick(picker, option)
+            .None
+        }
+        .KeepConnection => {
+            a.replacing_with = .None
+            .None
+        }
+        .Retry => a.begin("Loading your settings", .LoadConfig),
+        .SyncNow => {
+            let job = a.begin("Starting", .Sync)
+            if job is .Some(_) {
+                a.result = .None
+                a.notices = []
+            }
+            move job
+        }
+        .FindBanks => a.begin("Finding banks", .FindBanks { country: a.country.clone() }),
+        .CheckConnection => a.begin("Checking your bank connection", .CheckConnection),
+        .ConnectTo(id) => a.begin("Connecting to your bank", .Connect { institution_id: id.clone(), replace: false }),
+        .ReplaceConnection => {
+            let .Some(id) = a.replacing_with.clone() else { return .None }
+            a.replacing_with = .None
+            a.begin("Connecting to your bank", .Connect { institution_id: move id, replace: true })
+        }
+        .OpenLink => {
+            let .Some(connection) = a.connection.clone() else { return .None }
+            a.begin("Opening your browser", .OpenLink { url: connection.link })
+        }
+        .LoadAccounts => a.begin("Loading your accounts", .LoadChoices),
+        .SaveAccounts => {
+            let .Some(choices) = a.choices.clone() else { return .None }
+            a.begin("Saving", .SaveChoices(move choices))
+        }
+        .FindPlans => a.begin("Finding your YNAB plans", .FindPlans { ynab_key: a.form.ynab_key.clone() }),
+        .SaveSettings => a.begin("Saving", .SaveSettings(a.form.clone())),
     }
+}
+
+/// Starts a job, unless one is being done already.
+priv fn App.begin(mut a: App, step: str, move job: Job) -> Option<Job> {
+    if a.busy { return .None }
+    a.busy = true
+    a.step = step.clone()
+    a.error = ""
+    a.done = ""
+    a.open_picker = .None
+    .Some(move job)
 }
 
 /// Takes in what came from the worker.
 pub fn App.receive(mut a: App, move outcome: Outcome) {
     match move outcome {
-        .Loaded(config) => a.config = .Some(move config)
+        .Step(text) => {
+            a.step = move text
+            return
+        }
+        .Notice(text) => {
+            a.notices.push(move text)
+            return
+        }
         .Failed(message) => a.error = move message
-        _ => return,
+        .Loaded(config) => a.show(move config)
+        .SettingsSaved(config) => {
+            // These depend on the credentials and the plan
+            a.choices = .None
+            a.banks = []
+            a.show(move config)
+            a.done = "Your settings are saved."
+        }
+        .Plans(plans) => {
+            a.plans = move plans
+            if a.plans.len() == 1 { a.form.plan_id = a.plans[0].id.clone() }
+            if a.plans.len() == 0 { a.error = "Your YNAB account has no plans." }
+        }
+        .Banks(banks) => a.banks = move banks
+        .Checked(connection) => {
+            a.connection = move connection
+            if a.connection is .None { a.error = "Your bank connection no longer exists. Connect to your bank again." }
+        }
+        .Connected(.WouldReplace { institution_id }) => a.replacing_with = .Some(move institution_id)
+        .Connected(.Started { connection, config }) => {
+            a.connection = .Some(move connection)
+            // Not `show`, which would undo settings that are not saved yet
+            a.config = .Some(move config)
+            a.choices = .None
+        }
+        .LinkOpened => ()
+        .Choices(choices) => a.choices = .Some(move choices)
+        .ChoicesSaved(config) => {
+            a.config = .Some(move config)
+            a.done = "Your accounts are saved."
+        }
+        .Synced(result) => a.result = .Some(move result)
     }
     a.busy = false
+    a.step = ""
 }
+
+priv fn App.show(mut a: App, move config: Config) {
+    a.form = config.settings()
+    a.config = .Some(move config)
+}
+
+priv fn App.edit(mut a: App, field: Field, text: str) {
+    match field {
+        .YnabKey => a.form.ynab_key = edit_secret(a.form.ynab_key, text)
+        .SecretId => a.form.secret_id = edit_secret(a.form.secret_id, text)
+        .SecretKey => a.form.secret_key = edit_secret(a.form.secret_key, text)
+        .StartDate => a.form.start_date = text.clone()
+        .Country => a.country = text.clone()
+        .BankFilter => a.bank_filter = text.clone()
+    }
+}
+
+priv fn App.pick(mut a: App, picker: Picker, option: u64) {
+    match picker {
+        .Plan => if option < a.plans.len() { a.form.plan_id = a.plans[option].id.clone() }
+        .Account(row) => {
+            let .Some(choices) = a.choices.clone() else { return }
+            if row >= choices.targets.len() || option > choices.ynab_accounts.len() { return }
+            // The first option is not to sync it
+            choices.targets[row] = if option == 0 { UNMAPPED } else { choices.ynab_accounts[option - 1].id.clone() }
+            a.choices = .Some(move choices)
+            a.done = ""
+        }
+    }
+    a.open_picker = .None
+}
+
+/// What a secret is shown as.
+pub fn mask(secret: str) -> str {
+    let shown = ""
+    for _c: u32 in secret.chars() { shown.push(BULLET) }
+    shown
+}
+
+const BULLET: str = "•"
+
+/// The secret after its bullets were edited to be `shown`. Typing or pasting adds to it, wherever
+/// that is; deleting any of it starts it afresh, as nobody can see which part went.
+pub fn edit_secret(old: str, shown: str) -> str {
+    let hidden = mask(old).len()
+    let typed = shown.replace(BULLET, "")
+    if shown.len() != hidden + typed.len() { return typed }
+    let before: u64 = 0
+    while shown[before * BULLET.len()..shown.len()].starts_with(BULLET) { before += 1 }
+    let start = first_chars(old, before)
+    "$start$typed${old[start.len()..old.len()]}"
+}
+
+/// What the user has to do before syncing, and where.
+@derive(Eq, Show)
+pub struct Todo {
+    pub tab: Tab
+    pub text: str
+    pub action: str
+}
+
+pub fn App.todo(a: App) -> Option<Todo> {
+    let .Some(config) = a.config else { return .None }
+    if (try config.budget()).ok() is .None || (try config.bank_credentials()).ok() is .None {
+        return .Some(Todo { tab: .Settings, text: "Enter your YNAB and GoCardless keys, and choose your YNAB plan.", action: "Open Settings" })
+    }
+    if config.connection_id == "" {
+        return .Some(Todo { tab: .Bank, text: "Connect to your bank.", action: "Open Bank" })
+    }
+    if config.mappings.len() == 0 || config.mapped_connection_id != config.connection_id {
+        return .Some(Todo { tab: .Accounts, text: "Choose which YNAB account each of your bank accounts goes to.", action: "Open Accounts" })
+    }
+    .None
+}
+
+/// The banks whose name has the text that the user typed.
+pub fn App.matching_banks(a: App) -> Vec<Institution> {
+    let wanted = a.bank_filter.trim().lower()
+    [bank.clone() for bank in a.banks if bank.name.lower().contains(wanted)]
+}
+
+/// How many of the banks to draw: the user can narrow them down.
+pub const BANKS_SHOWN: u64 = 50

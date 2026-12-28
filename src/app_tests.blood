@@ -1,0 +1,160 @@
+namespace ynab_sync
+
+test "editing a secret adds to it, or starts it afresh" {
+    for (shown, expected) in [
+        ("•••", "abc"),
+        ("•••d", "abcd"),
+        ("d•••", "dabc"),
+        ("••xy•", "abxyc"),
+        ("", ""),
+        ("••", ""), // Nobody can see which part went
+        ("••d", "d"),
+        ("new", "new"),
+    ] {
+        assert edit_secret("abc", shown) == expected
+    }
+    assert edit_secret("", "k") == "k"
+    assert edit_secret("é😀", "••!") == "é😀!"
+    assert mask("é😀") == "••"
+}
+
+test "whatever is typed into a secret arrives" {
+    verify.property(seed: 1, trials: 500) { mut t =>
+        let secret = t.utf8(8).replace("•", "")
+        let typed = t.utf8(8).replace("•", "")
+        let hidden = mask(secret).len() / "•".len()
+        let at = t.pick(hidden + 1)
+        let shown = "${"•".repeat(at)}$typed${"•".repeat(hidden - at)}"
+        let edited = edit_secret(secret, shown)
+        edited.len() == secret.len() + typed.len() && edited.contains(typed) && edited == "${first_chars(secret, at)}$typed${secret[first_chars(secret, at).len()..secret.len()]}"
+    }
+}
+
+/// The app after it has loaded a configuration.
+fn opened(config: Config) -> App {
+    let (app, first) = App.start()
+    assert app.busy && first is .LoadConfig
+    app.receive(.Loaded(config.clone()))
+    assert !app.busy
+    app
+}
+
+test "says what to do before the first sync" {
+    let nothing = Config { start_date: day("2026-01-01") }
+    assert opened(nothing).todo() is .Some(todo) && todo.tab == .Settings
+    assert opened(Config { plan_id: "", ..ready() }).todo() is .Some(todo) && todo.tab == .Settings
+    assert opened(Config { connection_id: "", ..ready() }).todo() is .Some(todo) && todo.tab == .Bank
+    assert opened(Config { mappings: [], ..ready() }).todo() is .Some(todo) && todo.tab == .Accounts
+    assert opened(Config { mapped_connection_id: "old", ..ready() }).todo() is .Some(todo) && todo.tab == .Accounts
+    assert opened(ready()).todo() is .None
+}
+
+test "does one job at a time" {
+    let app = opened(ready())
+    assert app.on(.SyncNow) is .Some(.Sync)
+    assert app.busy
+    for msg in [Msg.SyncNow, .FindBanks, .SaveSettings, .LoadAccounts, .CheckConnection] { assert app.on(msg) is .None }
+    app.receive(.Step("Signing in"))
+    app.receive(.Notice("Please check"))
+    assert app.busy && app.step == "Signing in"
+    app.receive(.Synced(SyncResult { added: 2 }))
+    assert !app.busy && app.result is .Some(result) && result.added == 2
+    assert app.notices == ["Please check"]
+    assert app.on(.SyncNow) is .Some(.Sync)
+    assert app.result is .None && app.notices == [] // Of the previous sync
+}
+
+test "a failure is shown until it is dismissed or something else is tried" {
+    let app = opened(ready())
+    let _ = app.on(.SyncNow)
+    app.receive(.Failed("Offline"))
+    assert !app.busy && app.error == "Offline"
+    let _ = app.on(.Go(.Bank))
+    assert app.error == "Offline"
+    let _ = app.on(.DismissError)
+    assert app.error == ""
+    app.receive(.Failed("Offline"))
+    let _ = app.on(.SyncNow)
+    assert app.error == ""
+}
+
+test "a working connection is only replaced after asking" {
+    let app = opened(ready())
+    assert app.on(.ConnectTo("AMEX_GB")) is .Some(.Connect { replace, .. }) && !replace
+    app.receive(.Connected(.WouldReplace { institution_id: "AMEX_GB" }))
+    assert app.replacing_with == .Some("AMEX_GB")
+    let _ = app.on(.KeepConnection)
+    assert app.replacing_with is .None && app.on(.ReplaceConnection) is .None
+
+    app.receive(.Connected(.WouldReplace { institution_id: "AMEX_GB" }))
+    assert app.on(.ReplaceConnection) is .Some(.Connect { institution_id, replace }) && replace && institution_id == "AMEX_GB"
+}
+
+/// Does what a button does, and the job it starts.
+fn press(mut app: App, dir: str, msg: Msg) needs { Api, Progress, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { SyncError } {
+    let .Some(job) = app.on(msg) else { fail SyncError.new("There was no job to do") }
+    app.receive(perform(dir, move job)?)
+}
+
+test "connecting to a bank leads to choosing accounts" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        let config = Config { connection_id: "", mapped_connection_id: "", mappings: [], ..ready() }
+        save_config(home(td), config)?
+        let app = opened(config)
+        app.receive(.Choices(some_choices())) // Of an earlier connection
+        let _ = app.on(.Edit { field: .StartDate, text: "not saved yet" })
+        press(mut app, home(td), .ConnectTo("CHASE_GB"))?
+        assert app.todo() is .Some(todo) && todo.tab == .Accounts
+        assert app.config == .Some(load_config(home(td))?)
+        assert app.choices is .None && app.form.start_date == "not saved yet"
+
+        link(NEW_CONNECTION, [BANK_A])
+        press(mut app, home(td), .CheckConnection)?
+        assert app.connection is .Some(connection) && connection.status is .Linked
+        press(mut app, home(td), .LoadAccounts)?
+        let _ = app.on(.Pick { picker: .Account(0), option: 1 })
+        press(mut app, home(td), .SaveAccounts)?
+        assert app.todo() is .None
+    } }
+}
+
+fn some_choices() -> AccountChoices {
+    AccountChoices {
+        connection_id: CONNECTION,
+        bank_accounts: [BankAccount { id: BANK_A, name: "Current account", number: "GB1", balance: "12.34 GBP" }, BankAccount { id: BANK_B, name: "Saver", number: "", balance: "" }],
+        ynab_accounts: [Named { id: YNAB_A, name: "Current" }, Named { id: YNAB_B, name: "Savings" }],
+        targets: [YNAB_A, UNMAPPED],
+    }
+}
+
+test "picks where accounts go, and saves that" {
+    let app = opened(ready())
+    app.receive(.Choices(some_choices()))
+    let _ = app.on(.Toggle(.Account(1)))
+    assert app.open_picker == .Some(.Account(1))
+    let _ = app.on(.Pick { picker: .Account(1), option: 2 })
+    let _ = app.on(.Pick { picker: .Account(0), option: 0 })
+    let _ = app.on(.Pick { picker: .Account(9), option: 9 }) // Nothing to pick
+    assert app.open_picker is .None
+    assert app.on(.SaveAccounts) is .Some(.SaveChoices(choices)) && choices.targets == [UNMAPPED, YNAB_B]
+}
+
+test "a new plan means choosing from other accounts" {
+    let app = opened(ready())
+    app.receive(.Choices(some_choices()))
+    app.receive(.Plans([Named { id: "one", name: "One" }, Named { id: "two", name: "Two" }]))
+    let _ = app.on(.Pick { picker: .Plan, option: 1 })
+    let _ = app.on(.Edit { field: .YnabKey, text: "${mask("ynab-key")}2" })
+    assert app.on(.SaveSettings) is .Some(.SaveSettings(form)) && form.plan_id == "two" && form.ynab_key == "ynab-key2"
+    app.receive(.SettingsSaved(ready()))
+    assert app.choices is .None
+}
+
+test "finds banks by a part of their name" {
+    let app = opened(ready())
+    app.receive(.Banks([Institution { id: "1", name: "American Express", history_days: "" }, Institution { id: "2", name: "Chase", history_days: "730" }]))
+    let _ = app.on(.Edit { field: .BankFilter, text: " EXPR " })
+    assert [b.id.clone() for b in app.matching_banks()] == ["1"]
+}
