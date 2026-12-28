@@ -27,6 +27,8 @@ def validator(schema_file, name):
 
 
 POST_TRANSACTIONS = validator("ynab-openapi.json", "PostTransactionsWrapper")
+PATCH_TRANSACTIONS = validator("ynab-openapi.json", "PatchTransactionsWrapper")
+TRANSACTIONS = validator("ynab-openapi.json", "TransactionsResponse")
 GOCARDLESS = {
     name: validator("gocardless-openapi.json", name)
     for name in (
@@ -139,7 +141,7 @@ class FakeYNAB:
     def __init__(self):
         self.rows = []
         self.currency = "GBP"
-        self.errors = {}  # YNAB account id -> status
+        self.errors = {}  # YNAB account id, or "DELETE" -> status
 
     def __call__(self, request):
         if request.headers.get("Authorization") != "Bearer ynab-key":
@@ -167,9 +169,19 @@ class FakeYNAB:
                     }
                 },
             )
-        assert path in ("plans/plan-1/transactions", "budgets/plan-1/transactions"), path
+        match request.method, path.split("/"):
+            case "GET", ["plans", "plan-1", "accounts", account_id, "transactions"]:
+                return self.list(account_id, request.url.params["since_date"])
+            case "PATCH", ["plans", "plan-1", "transactions"]:
+                return self.update(json.loads(request.content))
+            case "DELETE", ["plans", "plan-1", "transactions", id]:
+                return self.delete(id)
+            case "POST", ["plans", "plan-1", "transactions"]:
+                return self.create(json.loads(request.content))
+            case _:
+                raise AssertionError(request.method, path)
 
-        body = json.loads(request.content)
+    def create(self, body):
         POST_TRANSACTIONS.validate(body)
         created, duplicates = [], []
         for txn in body["transactions"]:
@@ -180,25 +192,60 @@ class FakeYNAB:
             if import_id and (txn["account_id"], import_id) in known:
                 duplicates.append(import_id)
             else:
-                created.append(txn)
+                defaults = {"approved": False, "cleared": "uncleared", "deleted": False}
+                created.append({**defaults, **txn, "id": f"t{len(self.rows) + len(created)}"})
         self.rows += created
         return httpx2.Response(
             201,
             json={
                 "data": {
-                    "transaction_ids": [f"t{i}" for i in range(len(created))],
+                    "transaction_ids": [r["id"] for r in created],
                     "duplicate_import_ids": duplicates,
                     "server_knowledge": 1,
                 }
             },
         )
 
+    def list(self, account_id, since):
+        rows = [
+            {"subtransactions": [], **r, "account_name": "Current account"}
+            for r in self.rows
+            if r["account_id"] == account_id and r["date"] >= since and not r["deleted"]
+        ]
+        body = {"data": {"transactions": rows, "server_knowledge": 1}}
+        TRANSACTIONS.validate(body)
+        return httpx2.Response(200, json=body)
+
+    def update(self, body):
+        PATCH_TRANSACTIONS.validate(body)
+        for change in body["transactions"]:
+            row = self.row(change["id"])
+            ignored = {"date", "amount"} if row.get("subtransactions") else set()
+            row.update({"approved": False, **{k: v for k, v in change.items() if k not in ignored}})
+        return httpx2.Response(
+            200, json={"data": {"transaction_ids": [t["id"] for t in body["transactions"]], "server_knowledge": 1}}
+        )
+
+    def delete(self, id):
+        if status := self.errors.get("DELETE"):
+            return self.error(status, "Try again later")
+        row = self.row(id)
+        row["deleted"] = True
+        return httpx2.Response(
+            200,
+            json={"data": {"transaction": {**row, "account_name": "", "subtransactions": []}, "server_knowledge": 1}},
+        )
+
+    def row(self, id):
+        [row] = [r for r in self.rows if r["id"] == id and not r["deleted"]]
+        return row
+
     @staticmethod
     def error(status, detail):
         return httpx2.Response(status, json={"error": {"id": str(status), "name": "error", "detail": detail}})
 
     def amounts(self, account_id=YNAB_A):
-        return Counter(r["amount"] for r in self.rows if r["account_id"] == account_id)
+        return Counter(r["amount"] for r in self.rows if r["account_id"] == account_id and not r["deleted"])
 
 
 @pytest.fixture
