@@ -131,7 +131,10 @@ def add_connection() -> None:
         requisition = client.create_requisition("https://localhost", institution.id)
 
     # Only now is there something to replace the old connection with. The
-    # mappings stay until map-accounts knows which accounts the new one covers.
+    # mappings stay until map-accounts knows which accounts the new one covers,
+    # but sync refuses to use them for it.
+    if config.get("account_mappings") and (old := config["gocardless"].get("requisition_id")):
+        config["gocardless"].setdefault("mapped_requisition_id", old)  # Older versions did not save it
     config["gocardless"]["institution_id"] = institution.id
     config["gocardless"]["requisition_id"] = str(requisition.id)
     save_config(config)
@@ -180,6 +183,13 @@ def _link_problem(status: StatusEnum | Unset) -> str | None:
 
 def _check_mappings_are_current(config: dict[str, Any]) -> None:
     """Raise SyncError if the accounts were mapped for an earlier connection than the current one."""
+    mapped_for = config["gocardless"].get("mapped_requisition_id")
+    # Older versions did not save it, and then there is no telling
+    if mapped_for and mapped_for != config["gocardless"]["requisition_id"]:
+        raise SyncError(
+            "Your account mappings are for an earlier bank connection. "
+            "Please run 'ynab-sync map-accounts' to map the accounts of the new one."
+        )
 
 
 @cli.command()
@@ -219,6 +229,7 @@ def map_accounts() -> None:
             )
 
     config["account_mappings"] = mappings
+    config["gocardless"]["mapped_requisition_id"] = requisition_id
     save_config(config)
     click.echo("\nAccount mappings saved successfully!")
     click.echo("You can now run 'ynab-sync sync' to sync transactions.")

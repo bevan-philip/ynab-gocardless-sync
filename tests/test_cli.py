@@ -1,3 +1,5 @@
+from datetime import date
+
 import httpx2
 import pytest
 from click.testing import CliRunner
@@ -9,9 +11,12 @@ from tests.conftest import (
     NEW_REQUISITION,
     REQUISITION,
     YNAB_A,
+    booked,
     gocardless_error,
 )
 from ynab_sync import cli
+
+TODAY = date.today().isoformat()
 
 
 def test_help_lists_every_command():
@@ -205,6 +210,28 @@ def test_map_accounts_drops_accounts_of_the_previous_connection(run, write_confi
     run("map-accounts", input=f"{YNAB_A}\n")
 
     assert read_config()["account_mappings"] == {BANK_NEW: YNAB_A}
+
+
+@pytest.mark.parametrize("mapped", [{}, {"mapped_requisition_id": REQUISITION}])  # Older versions did not save it
+def test_sync_waits_until_the_accounts_of_a_new_connection_are_mapped(run, write_config, gocardless, ynab, mapped):
+    write_config(gocardless=mapped)
+    gocardless.accounts = {BANK_A: [booked(TODAY, "-5.00")]}
+    assert run("sync").exit_code == 0
+
+    gocardless.link(REQUISITION, [BANK_A], status="EX")
+    run("add-connection", input="gb\n1\n")
+    requests = len(gocardless.requests)
+    result = run("sync")
+
+    assert result.exit_code == 1 and "run 'ynab-sync map-accounts'" in result.output
+    assert len(gocardless.requests) == requests
+
+    gocardless.accounts = {BANK_NEW: [booked(TODAY, "-5.00"), booked(TODAY, "7.50")]}
+    gocardless.link(NEW_REQUISITION, [BANK_NEW])
+    run("map-accounts", input=f"{YNAB_A}\n")
+
+    assert run("sync").exit_code == 0
+    assert ynab.amounts() == {-5000: 1, 7500: 1}
 
 
 def test_map_accounts_rejects_unusable_ids(run, write_config, read_config, gocardless):
