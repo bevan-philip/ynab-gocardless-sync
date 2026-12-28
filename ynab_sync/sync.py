@@ -121,7 +121,7 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
         ) from None
     booked = read_bank_transactions(gocardless.get_booked_transactions(bank_account_id, date_from=since), currency)
     if not booked:
-        return SyncResult()
+        return SyncResult()  # Even if there were some before: too much to delete on the strength of nothing
 
     imported = store.load(ynab_account_id)
     changes = reconcile(imported, booked, bank_account_id, since)
