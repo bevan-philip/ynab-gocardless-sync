@@ -4,12 +4,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from http import HTTPStatus
-from typing import Any
 from uuid import UUID
 
 import click
 
-from .config import save_config
+from .config import Config, save_config
 from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
 from .ledger import ImportedTransaction, State, number, reconcile
@@ -38,14 +37,16 @@ class SyncResult:
     failures: list[str] = field(default_factory=list)
 
 
-def sync_transactions(config: dict[str, Any]) -> SyncResult:
+def sync_transactions(config: Config) -> SyncResult:
     """Sync every mapped account, saving progress after each one.
 
     An account that fails does not stop the others. Expired bank access does,
     because it affects all accounts and GoCardless suspends those that keep
     failing. It is also a 401 if a single account was closed.
     """
-    mappings = {bank: ynab for bank, ynab in config["account_mappings"].items() if ynab != UNMAPPED}
+    api_key, plan_id = config.ynab.credentials()
+    gocardless_credentials = config.gocardless.credentials()
+    mappings = {bank: ynab for bank, ynab in config.current_mappings().items() if ynab != UNMAPPED}
     # Import ids are only unique within one bank account, so two banks feeding
     # one YNAB account would hide each other's transactions.
     if shared := [ynab for ynab, count in Counter(mappings.values()).items() if count > 1]:
@@ -56,11 +57,7 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
 
     result = SyncResult()
     store = TransactionStore()
-    with (
-        GoCardlessClient(config["gocardless"]["secret_id"], config["gocardless"]["secret_key"]) as gocardless,
-        YNABClient(config["ynab"]["api_key"]) as ynab,
-    ):
-        plan_id = config["ynab"]["budget_id"]
+    with GoCardlessClient(*gocardless_credentials) as gocardless, YNABClient(api_key) as ynab:
         currency = ynab.get_currency(plan_id)
         for bank_account_id, ynab_account_id in mappings.items():
             since = _fetch_from(config, ynab_account_id)
@@ -77,7 +74,7 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
                 result.failures.append(f"{bank_account_id}: {e.message}")
                 continue
             if imported is None:
-                if ynab_account_id not in config["account_last_sync"]:
+                if ynab_account_id not in config.account_last_sync:
                     # The bank may not have caught up with the new connection. From
                     # today on, the lookback would miss most of what it adds later.
                     continue
@@ -86,7 +83,7 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
             result.duplicates += imported.duplicates
             result.updated += imported.updated
             result.deleted += imported.deleted
-            config["account_last_sync"][ynab_account_id] = date.today().isoformat()
+            config.account_last_sync[ynab_account_id] = date.today()
             save_config(config)
     return result
 
@@ -100,15 +97,14 @@ def _access_expired(error: SyncError) -> bool:
     )
 
 
-def _fetch_from(config: dict[str, Any], ynab_account_id: str) -> date:
+def _fetch_from(config: Config, ynab_account_id: str) -> date:
     # Keyed by YNAB account because bank account ids can change on reconnecting.
     # Never earlier than the start date: transactions from before it may be in
     # YNAB without an import id.
-    start = date.fromisoformat(config["sync_start_date"])
-    last = config["account_last_sync"].get(ynab_account_id)
+    last = config.account_last_sync.get(ynab_account_id)
     if not last:
-        return start
-    return max(start, date.fromisoformat(last) - LOOKBACK)
+        return config.sync_start_date
+    return max(config.sync_start_date, last - LOOKBACK)
 
 
 def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in the loop above

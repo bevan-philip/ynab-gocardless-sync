@@ -71,6 +71,7 @@ ignore = [
     "PLR2004",  # Expected values are literals
     "PT018",
     "S101",
+    "S106",     # Made-up credentials
 ]
 
 [tool.ty.src]
