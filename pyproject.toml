@@ -9,6 +9,7 @@ dependencies = [
     "click>=8.1.7",
     "httpx2>=2.18.2",
     "attrs>=22.2.0",
+    "sqlalchemy>=2.1.10",
 ]
 
 [project.scripts]

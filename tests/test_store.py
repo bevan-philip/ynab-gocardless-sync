@@ -11,7 +11,8 @@ from hypothesis import strategies as st
 from tests.conftest import YNAB_A, YNAB_B, keep_files_in
 from ynab_sync.errors import SyncError
 from ynab_sync.ledger import ImportedTransaction
-from ynab_sync.store import MIGRATIONS, TransactionStore
+from ynab_sync.migrations import MIGRATIONS
+from ynab_sync.store import TransactionStore
 
 TXN = ImportedTransaction("YNAB:-1000:2026-01-02:1", date(2026, 1, 2), -1000, "Shop", "id-1", "bank")
 
