@@ -9,9 +9,9 @@ from . import config
 from .errors import SyncError
 from .ledger import ImportedTransaction
 
-VERSION = 1
-SCHEMA = f"""
-BEGIN;
+# Each brings a database to the next version
+MIGRATIONS = [
+    """
 CREATE TABLE imported_transaction (
     ynab_account_id TEXT NOT NULL,
     import_id TEXT NOT NULL,
@@ -23,9 +23,9 @@ CREATE TABLE imported_transaction (
     removed INTEGER NOT NULL,
     PRIMARY KEY (ynab_account_id, import_id)
 ) STRICT;
-PRAGMA user_version = {VERSION};
-COMMIT;
-"""
+""",
+    "ALTER TABLE imported_transaction ADD COLUMN replaced INTEGER NOT NULL DEFAULT 0;",
+]
 
 
 class TransactionStore:
@@ -38,7 +38,7 @@ class TransactionStore:
         """Get everything imported into an account, oldest import first."""
         with self._connect() as db:
             rows = db.execute(
-                "SELECT import_id, date, amount, payee, bank_id, bank_account_id, removed"
+                "SELECT import_id, date, amount, payee, bank_id, bank_account_id, removed, replaced"
                 " FROM imported_transaction WHERE ynab_account_id = ? ORDER BY rowid",
                 (ynab_account_id,),
             ).fetchall()
@@ -51,8 +51,9 @@ class TransactionStore:
                 bank_id=bank_id,
                 bank_account_id=bank_account_id,
                 removed=bool(removed),
+                replaced=bool(replaced),
             )
-            for import_id, booked_on, amount, payee, bank_id, bank_account_id, removed in rows
+            for import_id, booked_on, amount, payee, bank_id, bank_account_id, removed, replaced in rows
         ]
 
     def save(self, ynab_account_id: str, transactions: list[ImportedTransaction]) -> None:
@@ -67,15 +68,16 @@ class TransactionStore:
                 txn.bank_id,
                 txn.bank_account_id,
                 int(txn.removed),
+                int(txn.replaced),
             )
             for txn in transactions
         ]
         with self._connect() as db, db:  # The second one commits, or rolls back on an error
             db.executemany(
-                "INSERT INTO imported_transaction VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                "INSERT INTO imported_transaction VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT DO UPDATE SET date = excluded.date, amount = excluded.amount, payee = excluded.payee,"
                 " bank_id = excluded.bank_id, bank_account_id = excluded.bank_account_id,"
-                " removed = excluded.removed",
+                " removed = excluded.removed, replaced = excluded.replaced",
                 rows,
             )
 
@@ -86,10 +88,10 @@ class TransactionStore:
             self._file.touch(mode=0o600)  # SQLite would let others read it
             with closing(sqlite3.connect(self._file)) as db:
                 [version] = db.execute("PRAGMA user_version").fetchone()
-                if version > VERSION:
+                if version > len(MIGRATIONS):
                     raise SyncError(f"{self._file} was written by a newer version of ynab-sync")
-                if version == 0:
-                    db.executescript(SCHEMA)
+                for number, migration in enumerate(MIGRATIONS[version:], version + 1):
+                    db.executescript(f"BEGIN; {migration} PRAGMA user_version = {number}; COMMIT;")
                 yield db
         except sqlite3.Error as e:
             raise SyncError(f"Could not use {self._file}: {e}") from e

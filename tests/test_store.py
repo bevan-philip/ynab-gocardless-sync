@@ -11,7 +11,7 @@ from hypothesis import strategies as st
 from tests.conftest import YNAB_A, YNAB_B, keep_files_in
 from ynab_sync.errors import SyncError
 from ynab_sync.ledger import ImportedTransaction
-from ynab_sync.store import TransactionStore
+from ynab_sync.store import MIGRATIONS, TransactionStore
 
 TXN = ImportedTransaction("YNAB:-1000:2026-01-02:1", date(2026, 1, 2), -1000, "Shop", "id-1", "bank")
 
@@ -58,6 +58,19 @@ def test_database_is_private(database):
     assert database.stat().st_mode & 0o777 == 0o600
 
 
+def test_upgrades_the_first_version(database):
+    database.parent.mkdir()
+    with sqlite3.connect(database) as db:
+        db.executescript(f"{MIGRATIONS[0]} PRAGMA user_version = 1;")
+        db.execute(
+            "INSERT INTO imported_transaction VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (YNAB_A, TXN.import_id, TXN.date.isoformat(), TXN.amount, TXN.payee, TXN.bank_id, TXN.bank_account_id, 0),
+        )
+    db.close()
+
+    assert contents() == [asdict(TXN)]
+
+
 def test_unusable_databases_are_reported(database):
     TransactionStore().save(YNAB_A, [TXN])
     with sqlite3.connect(database) as db:
@@ -80,6 +93,7 @@ TRANSACTIONS = st.builds(
     bank_id=st.none() | st.text(),
     bank_account_id=st.text(),
     removed=st.booleans(),
+    replaced=st.booleans(),
 )
 
 

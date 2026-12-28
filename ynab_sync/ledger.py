@@ -24,6 +24,7 @@ class ImportedTransaction:
     bank_id: str | None
     bank_account_id: str  # The account that last listed it
     removed: bool = False  # Kept, so that its import_id is not used again
+    replaced: bool = False  # By another import, so it is to be deleted from YNAB, if not removed yet
 
     def update(self, txn: BankTransaction, bank_account_id: str) -> None:
         """Take over how the bank describes it now."""
@@ -57,7 +58,7 @@ def reconcile(
     the changed ones, which depend on what YNAB allows. The new ones are
     returned, not added.
     """
-    live = [txn for txn in imported if not txn.removed]
+    live = [txn for txn in imported if not txn.removed and not txn.replaced]
     unusable = {None} | _repeated_ids(live) | _repeated_ids(booked)
 
     known_by_id = {txn.bank_id: txn for txn in live if txn.bank_id not in unusable}

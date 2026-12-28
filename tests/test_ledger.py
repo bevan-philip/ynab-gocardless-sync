@@ -95,6 +95,17 @@ def test_removed_transactions_keep_their_import_id():
     assert new.import_id == "YNAB:-2500:2026-01-02:2"
 
 
+def test_replaced_transactions_are_left_out():
+    imported = []
+    sync(imported, seen(5, bank_id="1"))
+    imported[0].replaced = True
+
+    changes = sync(imported, seen(5, bank_id="1"))
+
+    assert [t.import_id for t in changes.new] == ["YNAB:-2500:2026-01-05:2"] and not changes.withdrawn
+    assert sync(imported, seen(5, bank_id="1")) == Changes()
+
+
 @pytest.mark.parametrize("asked", [{"since": 1}, {"since": 5}, {"account": "reconnected"}])
 @pytest.mark.parametrize("again", [seen(6, bank_id="1"), seen(5, -9, bank_id="1")])
 def test_the_same_id_with_another_date_or_amount_has_changed(again, asked):
