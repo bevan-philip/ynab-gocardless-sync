@@ -1,6 +1,7 @@
 from collections import Counter
 from dataclasses import replace
 from datetime import date
+from itertools import permutations, product
 
 import pytest
 from hypothesis import given
@@ -149,7 +150,7 @@ def test_transactions_that_were_not_asked_for_are_not_withdrawn(asked):
     assert not sync(imported, seen(9, -1), **asked).withdrawn
 
 
-def transactions(bank_ids) -> st.SearchStrategy[list[BankTransaction]]:
+def transactions(bank_ids, max_size=8) -> st.SearchStrategy[list[BankTransaction]]:
     """Lists of booked transactions, from so few values that many look the same."""
     return st.lists(
         st.builds(
@@ -159,7 +160,7 @@ def transactions(bank_ids) -> st.SearchStrategy[list[BankTransaction]]:
             st.sampled_from(["Cafe", "Bakery"]),
             bank_ids,
         ),
-        max_size=8,
+        max_size=max_size,
     )
 
 
@@ -193,6 +194,51 @@ def test_always_ends_up_with_what_the_bank_lists(lists):
 
         assert described(live(imported)) == described(booked)
         assert len({t.import_id for t in imported}) == len(imported)
+
+
+def fewest_new(before, booked):
+    """Work out how few have to be imported again, by trying every way to pair the two lists."""
+
+    def usable(txn):
+        return txn.bank_id and all([t.bank_id for t in each].count(txn.bank_id) <= 1 for each in (before, booked))
+
+    def same_id(old, new):
+        return usable(old) and old.bank_id == new.bank_id
+
+    def same_content(old, new):
+        looks_the_same = (old.date, old.amount, old.payee) == (new.date, new.amount, new.payee)
+        return looks_the_same and not (usable(old) and usable(new))
+
+    old_left = [old for old in before if not any(same_id(old, new) for new in booked)]
+    new_left = [new for new in booked if not any(same_id(old, new) for old in before)]
+    shorter, longer = sorted([old_left, new_left], key=len)
+    paired = max(sum(map(same_content, shorter, order)) for order in permutations(longer, len(shorter)))
+    return len(new_left) - paired
+
+
+def check_replaces_no_more_than_needed(before, booked):
+    imported = []
+    sync(imported, *before)
+    changes = sync_all(imported, booked)
+
+    assert described(live(imported)) == described(booked)
+    assert len(changes.new) == fewest_new(before, booked), (before, booked)
+    assert len(changes.withdrawn) == len(before) - len(booked) + len(changes.new)
+
+
+def test_short_lists_replace_no_more_than_needed():
+    """Every pair of lists of up to two transactions, rather than a random few."""
+    looks = [(2, "Cafe"), (2, "Bakery"), (3, "Cafe")]
+    kinds = [seen(day, payee=payee, bank_id=bank_id) for (day, payee), bank_id in product(looks, [None, "1", "2"])]
+    lists = [[replace(t) for t in kind] for length in range(3) for kind in product(kinds, repeat=length)]
+
+    for before, booked in product(lists, repeat=2):
+        check_replaces_no_more_than_needed(before, booked)
+
+
+@given(transactions(ANY_IDS, max_size=5), transactions(ANY_IDS, max_size=5))
+def test_longer_lists_replace_no_more_than_needed(before, booked):
+    check_replaces_no_more_than_needed(before, booked)
 
 
 @given(transactions(ANY_IDS), transactions(ANY_IDS), st.data())
