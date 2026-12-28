@@ -1,0 +1,343 @@
+namespace ynab_sync
+
+const ALL: str = "2026-01-01"
+
+/// A transaction of a day in January 2026. An empty ID is none.
+fn seen(on: u64, payee: str = "Shop", bank_id: str = "", amount: i64 = -2500) -> BankTransaction {
+    let date = std.time.add_days(day(ALL), on.to_i64() - 1)
+    BankTransaction { date, amount, payee: payee.clone(), bank_id: if bank_id == "" { .None } else { .Some(bank_id.clone()) } }
+}
+
+/// Reconciles, and keeps the result as a sync would.
+fn reconcile_and_keep(mut imported: Vec<Imported>, booked: Vec<BankTransaction>, account: str = "bank", since: u64 = 1) -> Changes {
+    let changes = reconcile(mut imported, booked, account, seen(since).date)
+    for known in changes.new { imported.push(known.clone()) }
+    changes
+}
+
+/// Syncs, with YNAB allowing every change.
+fn sync_ledger(mut imported: Vec<Imported>, booked: Vec<BankTransaction>, since: u64 = 1) -> Changes {
+    let changes = reconcile_and_keep(mut imported, booked, "bank", since)
+    for change in changes.changed { imported[change.known].update(change.now, "bank") }
+    for i in changes.withdrawn { imported[i].remove() }
+    changes
+}
+
+fn ids(new: Vec<Imported>) -> Vec<str> { [known.import_id.clone() for known in new] }
+
+fn payees(new: Vec<Imported>) -> Vec<str> { [known.seen.payee.clone() for known in new] }
+
+const NO_CHANGES: Changes = Changes {}
+
+test "import IDs tell identical transactions apart" {
+    let imported: Vec<Imported> = []
+    let changes = reconcile_and_keep(mut imported, [seen(2), seen(2), seen(3)])
+    assert ids(changes.new) == ["YNAB:-2500:2026-01-02:1", "YNAB:-2500:2026-01-02:2", "YNAB:-2500:2026-01-03:1"]
+}
+
+test "a new twin listed first does not take over" {
+    let imported: Vec<Imported> = []
+    let _ = reconcile_and_keep(mut imported, [seen(2, "Cafe")])
+
+    let changes = reconcile_and_keep(mut imported, [seen(2, "Bakery"), seen(2, "Cafe")])
+
+    assert payees(changes.new) == ["Bakery"]
+    assert ids(changes.new) == ["YNAB:-2500:2026-01-02:2"]
+}
+
+test "the same ID is the same transaction under another name" {
+    let imported: Vec<Imported> = []
+    let _ = reconcile_and_keep(mut imported, [seen(2, "Cafe", "1")])
+
+    assert reconcile_and_keep(mut imported, [seen(2, "CAFE LTD LONDON", "1")], "reconnected") == NO_CHANGES
+    assert imported[0].seen.payee == "CAFE LTD LONDON"
+    assert imported[0].bank_account_id == "reconnected"
+}
+
+test "another ID is another transaction" {
+    for payee in ["Cafe", "Bakery"] {
+        let imported: Vec<Imported> = []
+        let _ = reconcile_and_keep(mut imported, [seen(2, "Cafe", "1")])
+
+        let changes = reconcile_and_keep(mut imported, [seen(2, payee, "2")])
+
+        assert changes.withdrawn == [0]
+        assert payees(changes.new) == [payee.clone()]
+        assert ids(changes.new) == ["YNAB:-2500:2026-01-02:2"]
+    }
+}
+
+test "without an ID, the date, amount and payee decide" {
+    for (before, after) in [("1", ""), ("", "1"), ("", "")] {
+        let imported: Vec<Imported> = []
+        let _ = reconcile_and_keep(mut imported, [seen(2, "Cafe", before)])
+
+        let other = if after == "" { "" } else { "2" }
+        let changes = reconcile_and_keep(mut imported, [seen(2, "Bakery", after), seen(2, "Cafe", other)])
+
+        assert payees(changes.new) == ["Bakery"]
+        assert changes.withdrawn == []
+        assert imported[0].seen == seen(2, "Cafe", other)
+    }
+}
+
+test "a repeated bank ID does not hide a transaction" {
+    let imported: Vec<Imported> = []
+    let _ = reconcile_and_keep(mut imported, [seen(2, "Cafe", "1")])
+
+    let changes = reconcile_and_keep(mut imported, [
+        seen(2, "Bakery", "1"),
+        seen(2, "Cafe", "1"),
+        seen(3, "Cafe", "1"),
+    ])
+
+    assert payees(changes.new) == ["Bakery", "Cafe"]
+    assert changes.new[1].seen.date == seen(3).date
+    assert changes.withdrawn == []
+}
+
+test "removed transactions keep their import ID" {
+    let imported: Vec<Imported> = []
+    let _ = reconcile_and_keep(mut imported, [seen(2)])
+    imported[0].remove()
+
+    assert ids(reconcile_and_keep(mut imported, [seen(2)]).new) == ["YNAB:-2500:2026-01-02:2"]
+}
+
+test "superseded transactions are left out" {
+    let imported: Vec<Imported> = []
+    let _ = reconcile_and_keep(mut imported, [seen(5, "Shop", "1")])
+    imported[0].supersede()
+
+    let changes = reconcile_and_keep(mut imported, [seen(5, "Shop", "1")])
+
+    assert ids(changes.new) == ["YNAB:-2500:2026-01-05:2"]
+    assert changes.withdrawn == []
+    assert reconcile_and_keep(mut imported, [seen(5, "Shop", "1")]) == NO_CHANGES
+}
+
+test "the same ID with another date or amount has changed" {
+    for again in [seen(6, "Shop", "1"), seen(5, "Shop", "1", -9)] {
+        for (account, since) in [("bank", 1u64), ("bank", 5), ("reconnected", 1)] {
+            let imported: Vec<Imported> = []
+            let _ = reconcile_and_keep(mut imported, [seen(5, "Shop", "1")])
+
+            let changes = reconcile_and_keep(mut imported, [again.clone()], account, since)
+
+            assert changes == Changes { changed: [Change { known: 0, now: again.clone() }] }
+            assert imported[0].seen == seen(5, "Shop", "1") // Until YNAB has it
+        }
+    }
+}
+
+test "an ID used again does not change an older transaction" {
+    let imported: Vec<Imported> = []
+    let _ = reconcile_and_keep(mut imported, [seen(5, "Shop", "1")])
+
+    let changes = reconcile_and_keep(mut imported, [seen(9, "Shop", "1")], "bank", 6)
+
+    assert changes.new.len() == 1
+    assert changes.changed.len() == 0
+    assert changes.withdrawn == []
+}
+
+test "transactions that were not asked for are not withdrawn" {
+    for (account, since) in [("bank", 5u64), ("bank", 6), ("other", 1)] {
+        let imported: Vec<Imported> = []
+        let _ = reconcile_and_keep(mut imported, [seen(5)])
+
+        assert reconcile_and_keep(mut imported, [seen(9, "Shop", "", -1)], account, since).withdrawn == []
+    }
+}
+
+// Properties, over lists made of so few values that many transactions look the same
+
+/// `ids` says how many different IDs there are, besides none.
+fn draw_list(mut t: std.Tape, max: u64, ids: u64) -> Vec<BankTransaction> {
+    t.vec<BankTransaction>(max) { mut t =>
+        let id = ["", "1", "2", "3"][t.pick(ids + 1)]
+        seen(2 + t.pick(3), if t.bool() { "Cafe" } else { "Bakery" }, id, if t.bool() { -2500 } else { 900 })
+    }
+}
+
+const ANY_IDS: u64 = 3 // Missing, repeated, and used again
+const NO_IDS: u64 = 0
+
+fn live(imported: Vec<Imported>) -> Vec<BankTransaction> {
+    [known.seen.clone() for known in imported if known.state is .Live]
+}
+
+/// What is left of a list after taking out the others, each at most once.
+fn without(list: Vec<BankTransaction>, others: Vec<BankTransaction>) -> Vec<BankTransaction> {
+    let left: Vec<BankTransaction> = []
+    let used = [false for _ in others]
+    for txn in list {
+        let found = false
+        for i in 0..others.len() {
+            if !found && !used[i] && others[i] == txn {
+                used[i] = true
+                found = true
+            }
+        }
+        if !found { left.push(txn.clone()) }
+    }
+    left
+}
+
+/// Whether two lists hold the same, in any order.
+fn same(a: Vec<BankTransaction>, b: Vec<BankTransaction>) -> bool {
+    a.len() == b.len() && without(a, b).len() == 0
+}
+
+fn all_different(texts: Vec<str>) -> bool {
+    let seen_before: Set<str> = Set.new()
+    for text in texts { if !seen_before.insert(text.clone()) { return false } }
+    true
+}
+
+test "always ends up with what the bank lists" {
+    verify.property(seed: 1, trials: 1000) { mut t =>
+        let imported: Vec<Imported> = []
+        for _ in 0..1 + t.pick(5) {
+            let booked = draw_list(mut t, 8, ANY_IDS)
+            let _ = sync_ledger(mut imported, booked)
+            if !same(live(imported), booked) || !all_different(ids(imported)) { return false }
+        }
+        true
+    }
+}
+
+/// How many transactions have the same ID as this one.
+fn count_same_id(txn: BankTransaction, list: Vec<BankTransaction>) -> u64 {
+    let n: u64 = 0
+    for other in list { if other.bank_id == txn.bank_id { n += 1 } }
+    n
+}
+
+fn is_usable_in(txn: BankTransaction, before: Vec<BankTransaction>, booked: Vec<BankTransaction>) -> bool {
+    txn.bank_id is .Some(_) && count_same_id(txn, before) <= 1 && count_same_id(txn, booked) <= 1
+}
+
+/// Works out how few have to be imported again, by trying every way to pair the two lists.
+fn fewest_new(before: Vec<BankTransaction>, booked: Vec<BankTransaction>) -> u64 {
+    let old_left: Vec<BankTransaction> = []
+    let new_left: Vec<BankTransaction> = []
+    for old in before {
+        if !(is_usable_in(old, before, booked) && count_same_id(old, booked) > 0) { old_left.push(old.clone()) }
+    }
+    for new in booked {
+        if !(is_usable_in(new, before, booked) && count_same_id(new, before) > 0) { new_left.push(new.clone()) }
+    }
+    let can_pair: Vec<Vec<bool>> = []
+    for old in old_left {
+        can_pair.push([
+            old.date == new.date && old.amount == new.amount && old.payee == new.payee
+                && !(is_usable_in(old, before, booked) && is_usable_in(new, before, booked))
+            for new in new_left
+        ])
+    }
+    let taken = [false for _ in new_left]
+    new_left.len() - most_pairs(can_pair, 0, mut taken)
+}
+
+fn most_pairs(can_pair: Vec<Vec<bool>>, from: u64, mut taken: Vec<bool>) -> u64 {
+    if from == can_pair.len() { return 0 }
+    let best = most_pairs(can_pair, from + 1, mut taken)
+    for n in 0..taken.len() {
+        if taken[n] || !can_pair[from][n] { continue }
+        taken[n] = true
+        best = std.num.max(best, 1 + most_pairs(can_pair, from + 1, mut taken))
+        taken[n] = false
+    }
+    best
+}
+
+fn replaces_no_more_than_needed(before: Vec<BankTransaction>, booked: Vec<BankTransaction>) -> bool {
+    let imported: Vec<Imported> = []
+    let _ = reconcile_and_keep(mut imported, before)
+    let changes = sync_ledger(mut imported, booked)
+    let fewest = fewest_new(before, booked)
+    same(live(imported), booked) && changes.new.len() == fewest && changes.withdrawn.len() + booked.len() == before.len() + fewest
+}
+
+test "short lists replace no more than needed" {
+    // Every pair of lists of up to two transactions, rather than a random few
+    let kinds: Vec<BankTransaction> = []
+    for (on, payee) in [(2u64, "Cafe"), (2, "Bakery"), (3, "Cafe")] {
+        for id in ["", "1", "2"] { kinds.push(seen(on, payee, id)) }
+    }
+    let lists: Vec<Vec<BankTransaction>> = [[]]
+    for a in kinds {
+        lists.push([a.clone()])
+        for b in kinds { lists.push([a.clone(), b.clone()]) }
+    }
+    assert lists.len() == 91
+    for before in lists {
+        for booked in lists {
+            if !replaces_no_more_than_needed(before, booked) { std.test.fail_msg("from $before to $booked") }
+        }
+    }
+}
+
+test "longer lists replace no more than needed" {
+    verify.property(seed: 2, trials: 2000) { mut t =>
+        replaces_no_more_than_needed(draw_list(mut t, 5, ANY_IDS), draw_list(mut t, 5, ANY_IDS))
+    }
+}
+
+test "the order of the list does not matter" {
+    verify.property(seed: 3, trials: 1000) { mut t =>
+        let imported: Vec<Imported> = []
+        let _ = sync_ledger(mut imported, draw_list(mut t, 8, ANY_IDS))
+        let booked = draw_list(mut t, 8, ANY_IDS)
+        let _ = sync_ledger(mut imported, booked)
+        for i in 0..booked.len() { booked.swap(i, i + t.pick(booked.len() - i)) }
+        sync_ledger(mut imported, booked) == NO_CHANGES
+    }
+}
+
+test "asking for fewer days changes nothing" {
+    verify.property(seed: 4, trials: 1000) { mut t =>
+        let booked = draw_list(mut t, 8, ANY_IDS)
+        let since = 2 + t.pick(3)
+        let first_day_listed = t.bool()
+        let imported: Vec<Imported> = []
+        let _ = sync_ledger(mut imported, booked)
+        let first = seen(since).date
+        let listed = [txn.clone() for txn in booked if txn.date > first || first_day_listed && txn.date == first]
+        sync_ledger(mut imported, listed, since) == NO_CHANGES
+    }
+}
+
+test "losing and gaining IDs changes nothing" {
+    verify.property(seed: 5, trials: 1000) { mut t =>
+        let booked = draw_list(mut t, 8, ANY_IDS)
+        let imported: Vec<Imported> = []
+        let _ = sync_ledger(mut imported, booked)
+        let without_ids = [BankTransaction { bank_id: .None, date: txn.date, amount: txn.amount, payee: txn.payee.clone() } for txn in booked]
+        sync_ledger(mut imported, without_ids) == NO_CHANGES && sync_ledger(mut imported, booked) == NO_CHANGES
+    }
+}
+
+test "without IDs, only the difference is replaced" {
+    verify.property(seed: 6, trials: 1000) { mut t =>
+        let before = draw_list(mut t, 8, NO_IDS)
+        let after = draw_list(mut t, 8, NO_IDS)
+        let imported: Vec<Imported> = []
+        let _ = sync_ledger(mut imported, before)
+        let changes = sync_ledger(mut imported, after)
+        let new = [known.seen.clone() for known in changes.new]
+        let withdrawn = [imported[i].seen.clone() for i in changes.withdrawn]
+        changes.changed.len() == 0 && same(new, without(after, before)) && same(withdrawn, without(before, after))
+    }
+}
+
+test "a transaction moves forward through its states" {
+    // Moving back, or changing one that is not live, traps
+    let known = number([seen(2)], [], "bank")[0].clone()
+    assert known.state is .Live
+    known.supersede()
+    assert known.state is .Superseded
+    known.remove()
+    assert known.state is .Removed
+}
