@@ -14,6 +14,18 @@ pub struct Named {
     pub name: str
 }
 
+/// What to add to YNAB for an import.
+pub fn to_new_transaction(known: Imported, ynab_account_id: str) -> ynab.NewTransaction {
+    ynab.NewTransaction {
+        account_id: ynab_account_id.clone(),
+        date: "${known.seen.date}",
+        amount: known.seen.amount,
+        payee_name: known.seen.payee.clone(),
+        cleared: "cleared",
+        import_id: known.import_id.clone(),
+    }
+}
+
 /// What YNAB has for something that was imported.
 @derive(Eq, Show)
 pub struct Existing {
@@ -27,34 +39,53 @@ pub struct Existing {
 
 /// The plans that a key gives access to.
 pub fn find_plans(key: str) -> Vec<Named> needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    [Named { id: plan.id.clone(), name: plan.name.clone() } for plan in ynab.plans(key.trim())?.data.plans]
 }
 
 /// The accounts that transactions can be added to.
 pub fn Budget.accounts(b: Budget) -> Vec<Named> needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let accounts = ynab.accounts(b.key, b.plan_id)?.data.accounts
+    [Named { id: account.id.clone(), name: account.name.clone() } for account in accounts if !account.closed && !account.deleted]
 }
 
 /// The plan's ISO currency code, or `None` if YNAB does not have one.
 pub fn Budget.currency(b: Budget) -> Option<str> needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    match ynab.plan_settings(b.key, b.plan_id)?.data.settings.currency_format {
+        .Some(format) => .Some(format.iso_code.clone()),
+        .None => .None,
+    }
 }
 
 /// Adds transactions, skipping any whose import ID the account already has. Returns how many were added.
 pub fn Budget.add(b: Budget, transactions: Vec<ynab.NewTransaction>) -> u64 needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    ynab.create_transactions(b.key, b.plan_id, ynab.PostTransactionsWrapper { transactions: transactions.clone() })?.data.transaction_ids.len()
 }
 
 /// An account's imported transactions, by import ID.
 pub fn Budget.imported(b: Budget, account_id: str, since: std.time.Date) -> Map<str, Existing> needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let found: Map<str, Existing> = Map.new()
+    for row in ynab.account_transactions(b.key, b.plan_id, account_id, since)?.data.transactions {
+        if row.deleted { continue }
+        let .Some(import_id) = row.import_id else { continue }
+        // A transaction does not say it is a transfer if only a part of it is
+        let split = false
+        let transfer = row.transfer_account_id is .Some(_)
+        for part in row.subtransactions {
+            if part.deleted { continue }
+            split = true
+            if part.transfer_account_id is .Some(_) { transfer = true }
+        }
+        let locked = transfer || row.cleared == "reconciled"
+        let _ = found.insert(import_id.clone(), Existing { id: row.id.clone(), approved: row.approved, split, locked })
+    }
+    found
 }
 
 /// Changes the date or amount of transactions, and nothing else about them.
 pub fn Budget.update(b: Budget, updates: Vec<ynab.SaveTransactionWithIdOrImportId>) needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    ynab.update_transactions(b.key, b.plan_id, ynab.PatchTransactionsWrapper { transactions: updates.clone() })?
 }
 
 pub fn Budget.delete(b: Budget, transaction_id: str) needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    ynab.delete_transaction(b.key, b.plan_id, transaction_id)?
 }

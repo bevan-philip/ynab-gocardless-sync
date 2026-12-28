@@ -1,0 +1,162 @@
+/// Checks JSON against the APIs' published schemas, so that the fakes cannot drift from the APIs.
+/// Covers the parts of JSON Schema that `schema/*.json` use, and refuses any other.
+namespace ynab_sync
+
+/// The `components.schemas` of both APIs.
+pub struct Schemas {
+    gocardless: std.json.Value
+    ynab: std.json.Value
+}
+
+pub fn load_schemas() -> Schemas needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    Schemas { gocardless: load_schema("schema/gocardless-openapi.json")?, ynab: load_schema("schema/ynab-openapi.json")? }
+}
+
+fn load_schema(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    std.json.Value.parse(std.sys.Fs.read_text(path)?)?.get("components")?.get("schemas")?
+}
+
+/// What is wrong with a value, or empty if it is valid.
+pub fn Schemas.problem(s: Schemas, service: Service, name: str, text: str) -> str {
+    let value = match try std.json.Value.parse(text) {
+        .Ok(v) => v.clone(),
+        .Err(_) => return "not JSON: $text",
+    }
+    let all: view std.json.Value = if service is .Ynab { s.ynab } else { s.gocardless }
+    let found = by_name(all, name, value)
+    if found == "" { "" } else { "$name$found in $text" }
+}
+
+fn by_name(all: std.json.Value, name: str, value: std.json.Value) -> str {
+    let .Some(schema) = all.get_view(name) else { return " is no schema" }
+    invalid(all, schema, value)
+}
+
+const ANNOTATIONS: [str; 7] = ["title", "description", "default", "readOnly", "writeOnly", "example", "deprecated"]
+
+fn invalid(all: std.json.Value, schema: std.json.Value, value: std.json.Value) -> str {
+    let .Object { keys, values } = schema else { return " has a schema that is not an object" }
+    let nullable = schema.get_view("nullable") is .Some(flag) && flag.as_bool() == .Some(true)
+    if nullable && value.is_null() { return "" }
+    for i in 0..keys.len() {
+        let rule = values.get(i)
+        let found = match keys.get(i) {
+            "$$ref" => {
+                let path = rule.as_str() ?? ""
+                let slash = std.text.rfind(path, "/") ?? 0
+                by_name(all, path[slash + 1..path.len()], value)
+            }
+            "allOf" => {
+                let problem = ""
+                for n in 0..rule.len() {
+                    if problem == "" && rule.at_view(n) is .Some(part) { problem = invalid(all, part, value) }
+                }
+                problem
+            }
+            "type" => wrong_type(rule, value),
+            "enum" => {
+                let known = false
+                for n in 0..rule.len() { if rule.at_view(n) is .Some(option) && option == value { known = true } }
+                if known { "" } else { " is not one of its options" }
+            }
+            "required" => {
+                let missing = ""
+                for n in 0..rule.len() {
+                    let key = if rule.at_view(n) is .Some(k) { k.as_str() ?? "" } else { "" }
+                    if value.is_object() && value.get_view(key) is .None { missing = " has no $key" }
+                }
+                missing
+            }
+            "properties" => {
+                let problem = ""
+                if rule is .Object { keys: names, values: rules } {
+                    for n in 0..names.len() {
+                        if problem == "" && value.get_view(names.get(n)) is .Some(property) {
+                            let inner = invalid(all, rules.get(n), property)
+                            if inner != "" { problem = ".${names.get(n)}$inner" }
+                        }
+                    }
+                }
+                problem
+            }
+            "items" => {
+                let problem = ""
+                if value.is_array() {
+                    for n in 0..value.len() {
+                        if problem == "" && value.at_view(n) is .Some(item) { problem = invalid(all, rule, item) }
+                    }
+                }
+                problem
+            }
+            "maxLength" => if char_count(value) > (rule.as_u64() ?? 0) { " is too long" } else { "" },
+            "minLength" => if value.is_str() && char_count(value) < (rule.as_u64() ?? 0) { " is too short" } else { "" },
+            "format" => wrong_format(rule.as_str() ?? "", value),
+            "nullable" => "",
+            other => if is_annotation(other) { "" } else { " has a rule that is not checked: $other" },
+        }
+        if found != "" { return found }
+    }
+    ""
+}
+
+fn is_annotation(key: str) -> bool {
+    for a in ANNOTATIONS { if a == key { return true } }
+    false
+}
+
+fn char_count(value: std.json.Value) -> u64 {
+    let n: u64 = 0
+    for _c: u32 in (value.as_str() ?? "").chars() { n += 1 }
+    n
+}
+
+fn is_type(value: std.json.Value, name: str) -> bool {
+    match name {
+        "string" => value.is_str(),
+        "integer" => value.as_i64() is .Some(_),
+        "number" => value.is_number(),
+        "boolean" => value.is_bool(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+fn wrong_type(rule: std.json.Value, value: std.json.Value) -> str {
+    if rule.as_str() is .Some(name) { return if is_type(value, name) { "" } else { " is no $name" } }
+    for i in 0..rule.len() {
+        if rule.at_view(i) is .Some(name) && is_type(value, name.as_str() ?? "") { return "" }
+    }
+    " has the wrong type"
+}
+
+fn wrong_format(format: str, value: std.json.Value) -> str {
+    let .Some(text) = value.as_str() else { return "" }
+    let ok = match format {
+        "uuid" => (try std.Uuid.parse(text)).ok() is .Some(_),
+        "date" => whole_date(text) is .Some(_),
+        "date-time" => date_prefix(text) is .Some(_) && text.len() > 10,
+        "uri" => text.contains("://"),
+        _ => true,
+    }
+    if ok { "" } else { " is no $format" }
+}
+
+fn check_new(schemas: Schemas, date: str, more: str) -> str {
+    let transaction = "{\"account_id\":\"aaaaaaaa-0000-4000-8000-000000000000\",\"date\":\"$date\",\"amount\":-5000$more}"
+    schemas.problem(.Ynab, "PostTransactionsWrapper", "{\"transactions\":[$transaction]}")
+}
+
+test "the checks find what is wrong" {
+    let schemas = provide { std.sys.Host } { load_schemas()? }
+
+    assert check_new(schemas, "2026-01-02", "") == ""
+    assert check_new(schemas, "2026-01-02", r#","payee_name":null"#) == ""
+    assert check_new(schemas, "2026-01-02", r#","cleared":"maybe""#).contains("not one of its options")
+    assert check_new(schemas, "2026-01-02", r#","import_id":"1234567890123456789012345678901234567""#).contains("too long")
+    assert check_new(schemas, "2026-01-02", r#","approved":"yes""#).contains("is no boolean")
+    assert check_new(schemas, "2026-02-30", "").contains("is no date")
+    assert schemas.problem(.GoCardless, "AccountTransactions", r#"{"transactions":{"pending":[]}}"#).contains("has no booked")
+    assert schemas.problem(.GoCardless, "Nothing", "{}").contains("is no schema")
+}

@@ -30,7 +30,13 @@ pub enum Connection.Status { Linked, Incomplete, Expired, Rejected, Suspended }
 
 /// Why the connection cannot be used, to follow "Your bank connection", or `None` if it can.
 pub fn Connection.Status.problem(s: Connection.Status) -> Option<str> {
-    .None
+    match s {
+        .Linked => .None,
+        .Incomplete => .Some("was never completed"),
+        .Expired => .Some("has expired"),
+        .Rejected => .Some("was rejected"),
+        .Suspended => .Some("was suspended"),
+    }
 }
 
 /// What helps the user to recognise a bank account. Unknown parts are empty.
@@ -43,28 +49,83 @@ pub struct BankAccount {
 }
 
 pub fn Bank.sign_in(credentials: BankCredentials) -> Bank needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let secrets = gocardless.JWTObtainPairRequest { secret_id: credentials.secret_id.clone(), secret_key: credentials.secret_key.clone() }
+    Bank { token: gocardless.new_token("", secrets)?.access }
 }
 
 /// The banks available in a country, given by its two-letter code.
 pub fn Bank.institutions(b: Bank, country: str) -> Vec<Institution> needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    [Institution { id: i.id.clone(), name: i.name.clone(), history_days: i.transaction_total_days.clone() ?? "" } for i in gocardless.institutions(b.token, country)?]
 }
 
 /// Starts connecting to a bank. The user completes it by visiting the link.
 pub fn Bank.connect(b: Bank, institution_id: str) -> Connection needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    // GoCardless insists on a page to go to afterwards. There is none, and none is needed.
+    let request = gocardless.RequisitionRequest { redirect: "https://localhost", institution_id: institution_id.clone() }
+    let made = gocardless.create_requisition(b.token, request)?
+    Connection { id: made.id.clone(), status: status_of(made.status), link: made.link.clone() ?? "", accounts: [] }
 }
 
 pub fn Bank.connection(b: Bank, id: str) -> Connection needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let found = gocardless.requisition(b.token, id)?
+    Connection { id: found.id.clone(), status: status_of(found.status), link: found.link.clone() ?? "", accounts: found.accounts.clone() ?? [] }
+}
+
+priv fn status_of(code: str) -> Connection.Status {
+    match code {
+        "LN" => .Linked,
+        "EX" => .Expired,
+        "RJ" => .Rejected,
+        "SU" => .Suspended,
+        _ => .Incomplete, // The steps of connecting a bank
+    }
 }
 
 pub fn Bank.describe(b: Bank, account_id: str) -> BankAccount needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let account = gocardless.account(b.token, account_id)?
+    // Banks allow only a few of these requests a day, and mapping works without
+    let details = if_available(try gocardless.account_details(b.token, account_id))?
+    let balances = if_available(try gocardless.account_balances(b.token, account_id))?
+
+    let none = gocardless.DetailSchema { display_name: .None, name: .None, owner_name: .None, scan: .None }
+    let d = match details {
+        .Some(answer) => answer.account.clone(),
+        .None => none,
+    }
+    BankAccount {
+        id: account_id.clone(),
+        name: first_text([d.display_name.clone(), d.name.clone(), account.name.clone(), d.owner_name.clone(), account.owner_name.clone()]) ?? "Unnamed account",
+        number: first_text([account.iban.clone(), d.scan.clone(), account.bban.clone()]) ?? "",
+        balance: match balances {
+            .Some(answer) => latest(answer.balances.clone() ?? []),
+            .None => "",
+        },
+    }
+}
+
+/// Turns an error status into `None`. Having no answer at all is still a failure.
+priv fn if_available<T: std.Clone>(answer: Result<T, SyncError>) -> Option<T> fails { SyncError } {
+    match answer {
+        .Ok(value) => .Some(value.clone()),
+        .Err(e) => if e.fault is .Some(_) { .None } else { fail e.clone() },
+    }
+}
+
+priv fn latest(balances: Vec<gocardless.BalanceSchema>) -> str {
+    let best: Option<u64> = .None
+    let best_date = ""
+    for i in 0..balances.len() {
+        let date = balances[i].reference_date.clone() ?? ""
+        if best is .None || date > best_date {
+            best = .Some(i)
+            best_date = date
+        }
+    }
+    let .Some(i) = best else { return "" }
+    "${balances[i].balance_amount.amount} ${balances[i].balance_amount.currency}"
 }
 
 /// An account's booked transactions, from a date onwards.
 pub fn Bank.booked(b: Bank, account_id: str, since: std.time.Date) -> Vec<gocardless.TransactionSchema> needs { Api } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    gocardless.account_transactions(b.token, account_id, since)?.transactions.booked
 }

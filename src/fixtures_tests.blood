@@ -45,3 +45,15 @@ pub fn error_of<T>(result: Result<T, SyncError>) -> str {
 
 /// A place for the app's files that does not exist yet, in a directory that is removed after the test.
 pub fn home(td: std.test.TempDir) -> str { std.path.join(td.path(), "ynab_sync") }
+
+/// A booked transaction as GoCardless returns it. `more` adds fields, or overrides them.
+pub fn booked(date: str, amount: str, more: str = "") -> str {
+    let fields: Vec<str> = ["\"transactionAmount\":{\"amount\":\"$amount\",\"currency\":\"GBP\"}"]
+    if !more.contains("\"bookingDate\"") { fields.push(pair("bookingDate", date)) }
+    if !more.contains("\"remittanceInformationUnstructured\"") { fields.push(pair("remittanceInformationUnstructured", "Shop")) }
+    if more != "" { fields.push(more.clone()) }
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// A field of a JSON object.
+pub fn pair(key: str, value: str) -> str { "\"$key\":\"$value\"" }

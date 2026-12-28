@@ -1,0 +1,389 @@
+/// Fakes for GoCardless and YNAB, in place of the network.
+///
+/// Everything above `Api` is real. What is sent, and everything the fakes say, is checked against
+/// the published schemas.
+namespace ynab_sync
+
+/// Everything there is outside the app. Tests read it, change it, and put it back.
+pub struct World {
+    pub bank_accounts: Vec<FakeAccount> = []
+    pub connections: Vec<FakeConnection> = []
+    /// By the start of the path, what GoCardless fails with.
+    pub bank_errors: Vec<(str, FakeError)> = []
+    /// Method and path of every request to either API.
+    pub requests: Vec<str> = []
+
+    pub rows: Vec<Row> = []
+    /// ISO code of the plan, or empty if it has none.
+    pub currency: str = "GBP"
+    /// Whether YNAB fails to add to the first account, and to delete.
+    pub refuses_to_add_to: str = ""
+    pub refuses_to_delete: bool = false
+    /// How many more changes YNAB accepts until it starts to fail.
+    pub writes_left: Option<u64> = .None
+    /// How many more answers to changes arrive until one is lost.
+    pub answers_left: Option<u64> = .None
+
+    /// What the user was told.
+    pub steps: Vec<str> = []
+    pub notices: Vec<str> = []
+}
+
+pub struct FakeAccount {
+    pub id: str
+    /// Booked transactions, as JSON.
+    pub booked: Vec<str> = []
+}
+
+pub struct FakeConnection {
+    pub id: str
+    pub accounts: Vec<str>
+    pub status: str = "LN"
+}
+
+pub struct FakeError {
+    pub status: u16
+    pub detail: str
+    pub kind: str = ""
+}
+
+/// A transaction in YNAB.
+@derive(Eq, Show)
+pub struct Row {
+    pub id: str
+    pub account_id: str
+    pub date: str
+    pub amount: i64
+    pub payee: str = ""
+    pub import_id: str = ""
+    pub memo: str = ""
+    pub approved: bool = false
+    pub cleared: str = "uncleared"
+    pub deleted: bool = false
+    /// The account that a transfer goes to, or empty.
+    pub transfer_to: str = ""
+    pub parts: Vec<Part> = []
+}
+
+@derive(Eq, Show)
+pub struct Part {
+    pub deleted: bool = false
+    pub transfer_to: str = ""
+}
+
+pub shareable service Fake {
+    fn world() -> World
+    fn put(world: World)
+}
+
+/// Both APIs, and what the user would see of the progress.
+pub layer Outside.Fake: Api, Progress, Fake needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let schemas: Schemas = load_schemas()?
+    let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World {})
+
+    fn send(request: ApiRequest) -> ApiAnswer fails { SyncError } {
+        let answered = state.with_mutex { mut w => try answer(mut w, schemas, request) }
+        answered?
+    }
+    fn step(text: str) { state.with_mutex { mut w => w.steps.push(text.clone()) } }
+    fn notice(text: str) { state.with_mutex { mut w => w.notices.push(text.clone()) } }
+    fn world() -> World { state.with_mutex { mut w => w.clone() } }
+    fn put(world: World) { state.with_mutex { mut w => w = world.clone() } }
+}
+
+/// Everything a sync needs, for a test to provide, and the clock and the fakes to control.
+pub bundle Outside = { Outside.Fake, std.sys.Clock.Test, sql.sqlite.Memory }
+
+/// Sets what the bank lists for an account.
+pub fn bank_lists(account: str, booked: Vec<str>) needs { Fake } {
+    let w = Fake.world()
+    let kept = [a.clone() for a in w.bank_accounts if a.id != account]
+    kept.push(FakeAccount { id: account.clone(), booked: booked.clone() })
+    w.bank_accounts = kept
+    Fake.put(w)
+}
+
+/// Lets the bank fail for paths that start like this.
+pub fn bank_fails(path: str, error: FakeError) needs { Fake } {
+    let w = Fake.world()
+    w.bank_errors.push((path.clone(), error.clone()))
+    Fake.put(w)
+}
+
+/// Lets YNAB and the bank work again.
+pub fn everything_works() needs { Fake } {
+    let w = Fake.world()
+    w.bank_errors = []
+    w.refuses_to_add_to = ""
+    w.refuses_to_delete = false
+    w.writes_left = .None
+    w.answers_left = .None
+    Fake.put(w)
+}
+
+/// Does something to a transaction in YNAB, as the user would.
+pub fn change_row(i: u64, change: |mut Row| -> ()) needs { Fake } {
+    let w = Fake.world()
+    change(mut w.rows[i])
+    Fake.put(w)
+}
+
+/// What is in a YNAB account: each amount in milliunits, in the order they were added.
+pub fn amounts(account: str = YNAB_A) -> Vec<i64> needs { Fake } {
+    [row.amount for row in Fake.world().rows if row.account_id == account && !row.deleted]
+}
+
+fn answer(mut w: World, schemas: Schemas, request: ApiRequest) -> ApiAnswer fails { SyncError } {
+    w.requests.push("${request.verb} ${request.path}")
+    match request.service {
+        .GoCardless => ask_bank(mut w, schemas, request),
+        .Ynab => {
+            let writes = request.verb != .Get
+            if writes && w.writes_left is .Some(left) {
+                if left == 0 { return ynab_error(429, "Try again later") }
+                w.writes_left = .Some(left - 1)
+            }
+            let answered = ask_ynab(mut w, schemas, request)
+            if writes && w.answers_left is .Some(left) {
+                if left == 0 { fail SyncError.new("Could not reach YNAB: it took too long to answer") }
+                w.answers_left = .Some(left - 1)
+            }
+            answered
+        }
+    }
+}
+
+fn reply(status: u16, body: str) -> ApiAnswer { ApiAnswer { status, body: std.bytes.of_str(body) } }
+
+/// Refuses, as loudly as a fake can, what the published schema does not allow.
+fn checked(schemas: Schemas, service: Service, schema: str, body: str) {
+    let problem = schemas.problem(service, schema, body)
+    assert problem == ""
+}
+
+// GoCardless
+
+fn bank_reply(schemas: Schemas, status: u16, schema: str, body: str) -> ApiAnswer {
+    checked(schemas, .GoCardless, schema, body)
+    reply(status, body)
+}
+
+fn bank_error(schemas: Schemas, error: FakeError) -> ApiAnswer {
+    let kind = if error.kind == "" { "" } else { ",${pair("type", error.kind)}" }
+    bank_reply(schemas, error.status, "ErrorResponse", "{${pair("summary", "Failed")},${pair("detail", error.detail)},\"status_code\":${error.status}$kind}")
+}
+
+fn connection_json(c: FakeConnection) -> str {
+    let accounts = std.text.join(["\"$id\"" for id in c.accounts], ",")
+    "{${pair("id", c.id)},${pair("status", c.status)},\"accounts\":[$accounts],${pair("institution_id", "CHASE_GB")},${pair("redirect", "https://localhost")},${pair("link", "https://bank.example/${c.id}")}}"
+}
+
+fn ask_bank(mut w: World, schemas: Schemas, request: ApiRequest) -> ApiAnswer {
+    if request.path == "/token/new/" {
+        checked(schemas, .GoCardless, "JWTObtainPairRequest", request.body)
+        if request.body != r#"{"secret_id":"id","secret_key":"key"}"# {
+            return bank_error(schemas, FakeError { status: 401, detail: "No active account found" })
+        }
+        return bank_reply(schemas, 200, "SpectacularJWTObtain", r#"{"access":"gc-token","access_expires":86400}"#)
+    }
+    if request.token != "gc-token" { return bank_error(schemas, FakeError { status: 401, detail: "Token is invalid or expired" }) }
+    for (prefix, error) in w.bank_errors {
+        if request.path.starts_with(prefix) { return bank_error(schemas, error) }
+    }
+
+    let not_found = FakeError { status: 404, detail: "Not found." }
+    let (path, query) = split_query(request.path)
+    let parts = [part.clone() for part in std.text.split(path, "/") if part != ""]
+    if parts[0] == "institutions" {
+        if query != "country=gb" { return reply(200, "[]") }
+        let chase = r#"{"id":"CHASE_GB","name":"Chase","bic":"CHASGB2L","transaction_total_days":"730","countries":["GB"],"logo":""}"#
+        let amex = r#"{"id":"AMEX_GB","name":"American Express","countries":["GB"],"logo":""}"#
+        for bank in [chase.clone(), amex.clone()] { checked(schemas, .GoCardless, "Integration", bank) }
+        return reply(200, "[$chase,$amex]")
+    }
+    if parts[0] == "requisitions" {
+        if request.verb is .Post {
+            checked(schemas, .GoCardless, "RequisitionRequest", request.body)
+            let new = FakeConnection { id: NEW_CONNECTION, accounts: [], status: "CR" }
+            w.connections.push(new.clone())
+            return bank_reply(schemas, 201, "SpectacularRequisition", connection_json(new))
+        }
+        for c in w.connections {
+            if c.id == parts[1] { return bank_reply(schemas, 200, "Requisition", connection_json(c)) }
+        }
+        return bank_error(schemas, not_found)
+    }
+    for account in w.bank_accounts {
+        if parts[0] != "accounts" || account.id != parts[1] { continue }
+        if parts.len() == 2 {
+            return bank_reply(schemas, 200, "Account", "{${pair("id", account.id)},${pair("iban", "IBAN-${account.id}")},${pair("status", "READY")},${pair("owner_name", "Sam")}}")
+        }
+        return match parts[2] {
+            "details" => bank_reply(schemas, 200, "AccountDetail", r#"{"account":{"name":"Current account","currency":"GBP"}}"#),
+            "balances" => bank_reply(schemas, 200, "AccountBalance", r#"{"balances":[
+                {"balanceAmount":{"amount":"1.00","currency":"GBP"},"balanceType":"expected","referenceDate":"2026-01-01"},
+                {"balanceAmount":{"amount":"12.34","currency":"GBP"},"balanceType":"expected","referenceDate":"2026-01-03"},
+                {"balanceAmount":{"amount":"2.00","currency":"GBP"},"balanceType":"expected"}
+            ]}"#),
+            _ => {
+                let since = query[std.num.min("date_from=".len(), query.len())..query.len()]
+                let listed = [json.clone() for json in account.booked if booking_date(json) >= since]
+                bank_reply(schemas, 200, "AccountTransactions", "{\"transactions\":{\"booked\":[${std.text.join(listed, ",")}],\"pending\":[]}}")
+            }
+        }
+    }
+    bank_error(schemas, not_found)
+}
+
+fn split_query(path: str) -> (str, str) {
+    match try std.text.split_once(path, "?") {
+        .Ok(pair) => (pair.before.clone(), pair.after.clone()),
+        .Err(_) => (path.clone(), ""),
+    }
+}
+
+@derive(std.Json)
+struct Dated { bookingDate: Option<str> }
+
+fn booking_date(booked: str) -> str {
+    match try std.json.decode<Dated>(booked) {
+        .Ok(txn) => txn.bookingDate.clone() ?? "9999",
+        .Err(_) => "9999",
+    }
+}
+
+// YNAB
+
+fn ynab_error(status: u16, detail: str) -> ApiAnswer {
+    reply(status, "{\"error\":{${pair("id", "$status")},${pair("name", "error")},${pair("detail", detail)}}}")
+}
+
+fn ynab_reply(schemas: Schemas, status: u16, schema: str, data: str) -> ApiAnswer {
+    let body = "{\"data\":$data}"
+    checked(schemas, .Ynab, schema, body)
+    reply(status, body)
+}
+
+fn account_json(id: str, name: str, closed: bool) -> str {
+    "{${pair("id", id)},${pair("name", name)},${pair("type", "checking")},\"on_budget\":true,\"closed\":$closed,\"note\":null,\"balance\":0,\"cleared_balance\":0,\"uncleared_balance\":0,\"transfer_payee_id\":null,\"deleted\":false}"
+}
+
+fn ask_ynab(mut w: World, schemas: Schemas, request: ApiRequest) -> ApiAnswer {
+    if request.token != "ynab-key" { return ynab_error(401, "Unauthorized") }
+    if request.path == "/plans" {
+        return ynab_reply(schemas, 200, "PlanSummaryResponse", "{\"plans\":[{${pair("id", PLAN)},${pair("name", "Household")}}]}")
+    }
+    let (path, query) = split_query(request.path)
+    let start = "/plans/$PLAN/"
+    if !path.starts_with(start) { return ynab_error(404, "Plan not found") }
+    let rest = path[start.len()..path.len()].clone()
+    let parts = [part.clone() for part in std.text.split(rest, "/")]
+    if parts[0] == "settings" {
+        let format = if w.currency == "" { "null" } else {
+            "{${pair("iso_code", w.currency)},${pair("example_format", "123,456.78")},\"decimal_digits\":2,${pair("decimal_separator", ".")},\"symbol_first\":true,${pair("group_separator", ",")},${pair("currency_symbol", "£")},\"display_symbol\":true}"
+        }
+        return ynab_reply(schemas, 200, "PlanSettingsResponse", "{\"settings\":{\"date_format\":{${pair("format", "DD/MM/YYYY")}},\"currency_format\":$format}}")
+    }
+    if parts[0] == "accounts" && parts.len() == 1 {
+        let accounts: Vec<str> = [account_json(YNAB_A, "Current", false), account_json(YNAB_B, "Savings", false), account_json(YNAB_CLOSED, "Old", true)]
+        return ynab_reply(schemas, 200, "AccountsResponse", "{\"accounts\":[${std.text.join(accounts, ",")}],\"server_knowledge\":1}")
+    }
+    if parts[0] == "accounts" {
+        let since = query["since_date=".len()..query.len()].clone()
+        let rows = [row_json(row) for row in w.rows if row.account_id == parts[1] && row.date >= since && !row.deleted]
+        return ynab_reply(schemas, 200, "TransactionsResponse", "{\"transactions\":[${std.text.join(rows, ",")}],\"server_knowledge\":1}")
+    }
+    match request.verb {
+        .Post => add_rows(mut w, schemas, request.body),
+        .Patch => change_rows(mut w, schemas, request.body),
+        _ => {
+            if w.refuses_to_delete { return ynab_error(429, "Try again later") }
+            for i in 0..w.rows.len() {
+                if w.rows[i].id != parts[1] || w.rows[i].deleted { continue }
+                w.rows[i].deleted = true
+                return ynab_reply(schemas, 200, "TransactionResponse", "{\"transaction\":${row_json(w.rows[i])},\"server_knowledge\":1}")
+            }
+            ynab_error(404, "Transaction not found")
+        }
+    }
+}
+
+fn nullable(text: str) -> str { if text == "" { "null" } else { "\"$text\"" } }
+
+fn row_json(row: Row) -> str {
+    let parts: Vec<str> = []
+    for part in row.parts {
+        parts.push("{${pair("id", "part-${parts.len()}")},${pair("transaction_id", row.id)},\"amount\":0,\"deleted\":${part.deleted},\"transfer_account_id\":${nullable(part.transfer_to)}}")
+    }
+    "{${pair("id", row.id)},${pair("date", row.date)},\"amount\":${row.amount},${pair("cleared", row.cleared)},\"approved\":${row.approved},${pair("account_id", row.account_id)},${pair("account_name", "Current")},\"deleted\":${row.deleted},\"import_id\":${nullable(row.import_id)},\"memo\":${nullable(row.memo)},\"transfer_account_id\":${nullable(row.transfer_to)},\"subtransactions\":[${std.text.join(parts, ",")}]}"
+}
+
+@derive(std.Json)
+struct Sent { transactions: Vec<SentTransaction> }
+
+@derive(std.Json)
+struct SentTransaction {
+    id: Option<str>
+    account_id: Option<str>
+    date: Option<str>
+    amount: Option<i64>
+    payee_name: Option<str>
+    import_id: Option<str>
+    cleared: Option<str>
+    approved: Option<bool>
+}
+
+fn sent_transactions(body: str) -> Vec<SentTransaction> {
+    match try std.json.decode<Sent>(body) {
+        .Ok(sent) => sent.transactions.clone(),
+        .Err(_) => [],
+    }
+}
+
+fn add_rows(mut w: World, schemas: Schemas, body: str) -> ApiAnswer {
+    checked(schemas, .Ynab, "PostTransactionsWrapper", body)
+    let created: Vec<Row> = []
+    let duplicates: Vec<str> = []
+    for txn in sent_transactions(body) {
+        let account_id = txn.account_id.clone() ?? ""
+        if account_id == w.refuses_to_add_to { return ynab_error(429, "Try again later") }
+        let import_id = txn.import_id.clone() ?? ""
+        let known = false
+        for row in w.rows { if row.account_id == account_id && row.import_id == import_id { known = true } }
+        for row in created { if row.account_id == account_id && row.import_id == import_id { known = true } }
+        if known && import_id != "" {
+            duplicates.push("\"$import_id\"")
+            continue
+        }
+        created.push(Row {
+            id: "t${w.rows.len() + created.len()}", account_id, import_id,
+            date: txn.date.clone() ?? "", amount: txn.amount ?? 0, payee: txn.payee_name.clone() ?? "", cleared: txn.cleared.clone() ?? "uncleared",
+        })
+    }
+    let ids: Vec<str> = []
+    for row in created {
+        ids.push("\"${row.id}\"")
+        w.rows.push(row.clone())
+    }
+    ynab_reply(schemas, 201, "SaveTransactionsResponse", "{\"transaction_ids\":[${std.text.join(ids, ",")}],\"duplicate_import_ids\":[${std.text.join(duplicates, ",")}],\"server_knowledge\":1}")
+}
+
+fn change_rows(mut w: World, schemas: Schemas, body: str) -> ApiAnswer {
+    checked(schemas, .Ynab, "PatchTransactionsWrapper", body)
+    let ids: Vec<str> = []
+    for change in sent_transactions(body) {
+        for i in 0..w.rows.len() {
+            if change.id != .Some(w.rows[i].id.clone()) || w.rows[i].deleted { continue }
+            ids.push("\"${w.rows[i].id}\"")
+            // Read literally, the API clears this if it is left out
+            w.rows[i].approved = change.approved ?? false
+            let is_split = false
+            for part in w.rows[i].parts { if !part.deleted { is_split = true } }
+            if is_split { continue } // YNAB ignores these for splits
+            if change.date is .Some(date) { w.rows[i].date = date.clone() }
+            if change.amount is .Some(amount) { w.rows[i].amount = amount }
+        }
+    }
+    assert ids.len() == sent_transactions(body).len()
+    ynab_reply(schemas, 200, "SaveTransactionsResponse", "{\"transaction_ids\":[${std.text.join(ids, ",")}],\"server_knowledge\":1}")
+}
