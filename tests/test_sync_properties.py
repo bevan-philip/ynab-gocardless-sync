@@ -74,10 +74,9 @@ class SyncMachine(RuleBasedStateMachine):
         return self.ynab(request)
 
     def row(self, purchase):
-        """Get its row in YNAB, if it has one."""
+        """Get its row in YNAB, if it has one. A failed sync can leave the one it replaces, too."""
         rows = [r for r in self.ynab.rows if r["payee_name"] == purchase.id and not r["deleted"]]
-        assert len(rows) <= 1, f"{purchase.id} is in YNAB more than once"
-        return rows[0] if rows else None
+        return rows[-1] if rows else None
 
     # What the bank does
 
@@ -132,17 +131,16 @@ class SyncMachine(RuleBasedStateMachine):
         expected = self.expected()
         assert not self.run_sync().failures
         assert self.contents() == expected
+        if self.listed:
+            assert self.ynab.amounts().total() == len(expected), "Something is in YNAB more than once"
 
-    # The second failure in test_a_failed_sync_is_made_up_for needs two
-    @precondition(lambda self: sum(self.has_outdated_split(p) for p in self.listed) <= 1)
+    # Whether a deleted one counts as new, should it come back, depends on how far the sync gets
+    @precondition(lambda self: not any(p.deleted and p not in self.listed for p in self.known))
     @rule(writes=st.integers(0, 4))
-    def sync_again_after_a_failure(self, writes):
-        expected = self.expected()
+    def sync_with_failure(self, writes):
         self.writes_left = writes
         self.run_sync()
         self.writes_left = None
-        assert not self.run_sync().failures
-        assert self.contents() == expected
 
     @precondition(lambda self: self.listed)
     @rule()
@@ -209,29 +207,34 @@ def machine():
     machine.teardown()
 
 
-@pytest.mark.xfail(strict=True, reason="What YNAB did accept is not saved when a later request fails")
-@pytest.mark.parametrize("scenario", ["withdrawn, then restored", "split, then changed again"])
-def test_a_failed_sync_is_made_up_for(machine, scenario):
-    for position, amount in enumerate([-5000, -5000, 7500]):
-        machine.book(3, amount, position)
-    first, second, _ = machine.known
+def test_a_failed_sync_is_made_up_for(machine):
+    """The machine finds these too, but not in every run."""
+    for position in range(4):
+        machine.book(3, -5000, position)
+    withdrawn, also_withdrawn, *splits = machine.known
     machine.sync()
 
-    if scenario == "withdrawn, then restored":
-        machine.withdraw_or_restore(first)
-        machine.withdraw_or_restore(second)
-        machine.writes_left = 1  # Deletes the first
-        assert machine.run_sync().failures
-        machine.writes_left = None
-        machine.withdraw_or_restore(first)
-    else:
-        for purchase in (first, second):
-            machine.split(purchase)
-            machine.change(purchase, 3, -6000)
-        machine.writes_left = 2  # Creates both replacements, and deletes the first
-        assert machine.run_sync().failures
-        machine.writes_left = None
-        machine.sync()
-        machine.change(first, 3, 7500)
+    machine.withdraw_or_restore(withdrawn)
+    machine.withdraw_or_restore(also_withdrawn)
+    machine.sync_with_failure(1)  # Deletes the first
+    machine.withdraw_or_restore(withdrawn)
+    machine.sync()
 
+    for purchase in splits:
+        machine.split(purchase)
+        machine.change(purchase, 3, -6000)
+    machine.sync_with_failure(2)  # Creates both replacements, and deletes the first
+    machine.change(splits[0], 3, 7500)
+    machine.sync()
+
+
+def test_a_failed_replacement_is_finished_on_the_first_day_asked_for(machine):
+    """What the bank no longer lists on that day is not deleted, but this has to be."""
+    machine.config["sync_start_date"] = machine.day(3)
+    machine.book(3, -5000, 0)
+    machine.sync()
+
+    machine.split(machine.known[0])
+    machine.change(machine.known[0], 3, -6000)
+    machine.sync_with_failure(1)  # Creates the replacement
     machine.sync()

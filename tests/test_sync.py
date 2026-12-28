@@ -136,13 +136,17 @@ def test_changed_splits_are_replaced(imported, run, gocardless, ynab, failure):
     part = {"transaction_id": "t0", "amount": -2500, "deleted": False}
     ynab.rows[0]["subtransactions"] = [{**part, "id": "s0"}, {**part, "id": "s1"}]
     gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
+    output = ""
     if failure:
         ynab.errors[failure] = 429
-        assert run("sync").exit_code == 1
+        result = run("sync")
+        assert result.exit_code == 1
+        output = result.output
         ynab.errors.clear()
 
-    assert "Please split it again" in run("sync").output
-    run("sync")
+    output += run("sync").output
+    assert "Please split it again" in output and "no longer lists" not in output
+    assert "Deleted" not in run("sync").output
 
     assert ynab.amounts() == {-6000: 1, -1000: 1}
 
