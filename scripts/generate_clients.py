@@ -32,7 +32,15 @@ APIS = [
     Api(
         schema="ynab-openapi.json",
         package="ynab_api",
-        operations=frozenset({"createTransaction", "getPlanSettingsById"}),
+        operations=frozenset(
+            {
+                "createTransaction",
+                "deleteTransaction",
+                "getPlanSettingsById",
+                "getTransactionsByAccount",
+                "updateTransactions",
+            }
+        ),
     ),
     # https://bankaccountdata.gocardless.com/api/v2/swagger.json
     Api(
