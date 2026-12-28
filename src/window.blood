@@ -4,12 +4,243 @@ namespace ynab_sync
 const THEME: ui.tokens.Theme = .Dark
 
 pub fn App.draw(a: App, mut v: ui.View<Msg>) {
-    let page = v.style(ui.Style { pad: ui.Insets.all(20.0), bg: .Some(ui.Theme.dark().bg) })
-    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: page }) { mut v =>
-        let active: u64 = 0
-        for i in 0..TABS.len() { if TABS[i] == a.tab { active = i } }
-        ui.kit.tabs(mut v, "tabs", ["Sync", "Bank", "Accounts", "Settings"], active, .Underline, THEME, { i => Msg.Go(TABS[i]) })
-        if a.error != "" { ui.kit.callout(mut v, "error", .Danger, "", a.error, THEME) }
-        if a.tab == .Sync { ui.kit.button(mut v, "now", "Sync now", ui.kit.ButtonStyle { kind: .Primary, disabled: a.busy }, THEME, Msg.SyncNow) }
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let page = v.style(ui.Style { pad: ui.Insets.all(20.0), bg: .Some(ui.Theme.dark().bg) })
+        v.col("main", ui.Box { h: .Fill, gap: 14.0, style: page }) { mut v =>
+            let active: u64 = 0
+            for i in 0..TABS.len() { if TABS[i] == a.tab { active = i } }
+            ui.kit.tabs(mut v, "tabs", ["Sync", "Bank", "Accounts", "Settings"], active, .Underline, THEME, { i => Msg.Go(TABS[i]) })
+            if a.error != "" {
+                v.row("error", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.callout(mut v, "message", .Danger, "That did not work", a.error, THEME)
+                    ui.kit.button(mut v, "dismiss", "Dismiss", .{}, THEME, Msg.DismissError)
+                }
+            }
+            if a.done != "" { ui.kit.callout(mut v, "done", .Ok, "", a.done, THEME) }
+            v.scroll("page", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+                if a.config is .None {
+                    if !a.busy { a.button(mut v, "retry", "Try again", .Primary, .Retry) }
+                } else {
+                    match a.tab {
+                        .Sync => a.draw_sync(mut v)
+                        .Bank => a.draw_bank(mut v)
+                        .Accounts => a.draw_accounts(mut v)
+                        .Settings => a.draw_settings(mut v)
+                    }
+                }
+            }
+            if a.busy {
+                v.row("status", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    ui.kit.spinner(mut v, "spinner", 16.0, ui.Theme.dark().accent)
+                    v.text("step", "${a.step}…", quiet(mut v))
+                }
+            }
+        }
+        if a.replacing_with is .Some(_) { draw_replace(mut v) } // Above everything else
     }
+}
+
+priv fn draw_replace(mut v: ui.View<Msg>) {
+    ui.kit.dialog(mut v, "replace", true, "Replace your bank connection?", THEME, Msg.KeepConnection) { mut v =>
+        v.text("why", "Your present connection still works. After replacing it, you have to choose again where your accounts go.", quiet(mut v))
+        v.row("answers", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "yes", "Replace it", ui.kit.ButtonStyle { kind: .Danger }, THEME, Msg.ReplaceConnection)
+            ui.kit.button(mut v, "no", "Keep it", .{}, THEME, Msg.KeepConnection)
+        }
+    }
+}
+
+priv fn App.draw_sync(a: App, mut v: ui.View<Msg>) {
+    if a.todo() is .Some(todo) {
+        ui.kit.card_titled(mut v, "todo", "Before you can sync", todo.text, .Default, THEME) { mut v =>
+            a.button(mut v, "go", todo.action, .Primary, .Go(todo.tab))
+        }
+        return
+    }
+    if a.config is .Some(config) {
+        ui.kit.card_titled(mut v, "sync", "Bring YNAB up to date", "Imports your bank's transactions since ${config.start_date}.", .Default, THEME) { mut v =>
+            a.button(mut v, "now", "Sync now", .Primary, .SyncNow)
+        }
+    }
+    if a.result is .Some(result) { draw_result(mut v, result) }
+    for i in 0..a.notices.len() {
+        v.col_ix(i, ui.Box {}) { mut v => ui.kit.callout(mut v, "notice", .Warn, "", a.notices[i], THEME) }
+    }
+}
+
+priv fn draw_result(mut v: ui.View<Msg>, result: SyncResult) {
+    let summary = "Added ${count(result.added)} (${result.duplicates} already there)."
+    if result.updated > 0 { summary.push(" Updated ${count(result.updated)} that the bank changed.") }
+    if result.deleted > 0 { summary.push(" Deleted ${count(result.deleted)} that the bank no longer lists.") }
+    let failed = result.failures.len() > 0
+    ui.kit.callout(mut v, "result", if failed { .Warn } else { .Ok }, if failed { "Some accounts were not synced" } else { "Synced" }, summary, THEME)
+    v.col("failures", ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..result.failures.len() {
+            v.col_ix(i, ui.Box {}) { mut v => ui.kit.callout(mut v, "failure", .Danger, "", result.failures[i], THEME) }
+        }
+    }
+    if result.access_expired {
+        ui.kit.button(mut v, "reconnect", "Connect to your bank again", ui.kit.ButtonStyle { kind: .Primary }, THEME, Msg.Go(.Bank))
+    }
+}
+
+priv fn count(transactions: u64) -> str {
+    if transactions == 1 { "1 transaction" } else { "$transactions transactions" }
+}
+
+priv fn App.draw_bank(a: App, mut v: ui.View<Msg>) {
+    let connected = a.config is .Some(config) && config.connection_id != ""
+    ui.kit.card_titled(mut v, "connection", "Your bank connection", a.connection_text(connected), .Default, THEME) { mut v =>
+        if a.connection is .Some(connection) && connection.status is .Incomplete && connection.link != "" {
+            v.text("how", "Give access on your bank's site. You can also open this link on your phone. When it ends on a page that cannot be reached, you are done: come back here.", quiet(mut v))
+            // A field, so that the link can be copied. Changes to it are dropped.
+            v.field("link", "Link to your bank", connection.link, ui.FieldSpec { style: field_style(mut v, "link", false) }, { move _text => Msg.Poll })
+            a.button(mut v, "open", "Open in browser", .Primary, .OpenLink)
+        }
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            if connected { a.button(mut v, "check", "Check connection", .Secondary, .CheckConnection) }
+            if a.connection is .Some(connection) && connection.status is .Linked {
+                a.button(mut v, "accounts", "Choose accounts", .Primary, .Go(.Accounts))
+            }
+        }
+    }
+    ui.kit.card_titled(mut v, "find", if connected { "Connect to a bank again" } else { "Connect to your bank" }, "Banks are listed by country, as a two-letter code such as gb.", .Default, THEME) { mut v =>
+        v.row("where", ui.Box { gap: 8.0, align: .End }) { mut v =>
+            v.col("narrow", ui.Box { w: .Fixed(110.0) }) { mut v => draw_field(mut v, "country", "Country", a.country, .Country) }
+            a.button(mut v, "find", "Find banks", if a.banks.len() == 0 { .Primary } else { .Secondary }, .FindBanks)
+        }
+        if a.banks.len() == 0 { return }
+        draw_field(mut v, "filter", "Find by name", a.bank_filter, .BankFilter)
+        let matching = a.matching_banks()
+        if matching.len() == 0 { v.text("none", "No bank has that in its name.", quiet(mut v)) }
+        v.col("banks", ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..std.num.min(matching.len(), BANKS_SHOWN) {
+                v.row(matching[i].id, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                        v.text("name", matching[i].name, plain(mut v))
+                        if matching[i].history_days != "" { v.text("history", "${matching[i].history_days} days of history", quiet(mut v)) }
+                    }
+                    a.button(mut v, "connect", "Connect", .Secondary, .ConnectTo(matching[i].id.clone()))
+                }
+            }
+        }
+        if matching.len() > BANKS_SHOWN {
+            v.text("more", "And ${matching.len() - BANKS_SHOWN} more. Type a part of the name to find yours.", quiet(mut v))
+        }
+    }
+}
+
+priv fn App.connection_text(a: App, connected: bool) -> str {
+    if a.connection is .Some(connection) {
+        return match connection.status.problem() {
+            .None => "Your bank connection works.",
+            .Some(problem) => if connection.status is .Incomplete {
+                "Your bank connection is not complete yet."
+            } else {
+                "Your bank connection $problem. Connect again below."
+            },
+        }
+    }
+    if connected { "You have connected to a bank before." } else { "You have not connected to a bank yet." }
+}
+
+priv fn App.draw_accounts(a: App, mut v: ui.View<Msg>) {
+    let .Some(choices) = a.choices else {
+        ui.kit.card_titled(mut v, "load", "Where your bank accounts go", "Choose a YNAB account for each account at your bank.", .Default, THEME) { mut v =>
+            a.button(mut v, "go", "Load accounts", .Primary, .LoadAccounts)
+        }
+        return
+    }
+    let options: Vec<str> = ["Do not sync"]
+    for account in choices.ynab_accounts { options.push(account.name.clone()) }
+    for row in 0..choices.bank_accounts.len() {
+        let account = choices.bank_accounts[row].clone()
+        let about = if account.number != "" && account.balance != "" { "${account.number} · ${account.balance}" } else { "${account.number}${account.balance}" }
+        let selected: u64 = 0
+        for i in 0..choices.ynab_accounts.len() {
+            if choices.ynab_accounts[i].id == choices.targets[row] { selected = i + 1 }
+        }
+        v.col_ix(row, ui.Box {}) { mut v =>
+            ui.kit.card_titled(mut v, "account", account.name, about, .Default, THEME) { mut v =>
+                a.draw_picker(mut v, "target", "", options, .Some(selected), .Account(row))
+            }
+        }
+    }
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        a.button(mut v, "save", "Save accounts", .Primary, .SaveAccounts)
+        a.button(mut v, "reload", "Load again", .Secondary, .LoadAccounts)
+    }
+}
+
+priv fn App.draw_settings(a: App, mut v: ui.View<Msg>) {
+    ui.kit.card_titled(mut v, "ynab", "YNAB", "Create a personal access token under Developer Settings in your YNAB account.", .Default, THEME) { mut v =>
+        draw_field(mut v, "key", "Personal access token", mask(a.form.ynab_key), .YnabKey)
+        let selected: Option<u64> = .None
+        for i in 0..a.plans.len() { if a.plans[i].id == a.form.plan_id { selected = .Some(i) } }
+        let unknown = if a.form.plan_id == "" { "None chosen" } else { "Plan ${a.form.plan_id}" }
+        v.text("plan_label", "Plan", quiet(mut v))
+        a.draw_picker(mut v, "plan", unknown, [plan.name.clone() for plan in a.plans], selected, .Plan)
+        a.button(mut v, "find", "Find plans", .Secondary, .FindPlans)
+    }
+    ui.kit.card_titled(mut v, "gocardless", "GoCardless", "Create a user secret for Bank Account Data on GoCardless's site.", .Default, THEME) { mut v =>
+        draw_field(mut v, "id", "Secret ID", mask(a.form.secret_id), .SecretId)
+        draw_field(mut v, "secret", "Secret key", mask(a.form.secret_key), .SecretKey)
+    }
+    ui.kit.card_titled(mut v, "from", "Transactions", "Nothing from before this date is imported.", .Default, THEME) { mut v =>
+        draw_field(mut v, "start", "Import from (YYYY-MM-DD)", a.form.start_date, .StartDate)
+    }
+    a.button(mut v, "save", "Save settings", .Primary, .SaveSettings)
+}
+
+/// A button that cannot be used while a job is being done, except to look elsewhere.
+priv fn App.button(a: App, mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, move msg: Msg) {
+    let disabled = a.busy && !(msg is .Go(_))
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, disabled }, THEME, move msg)
+}
+
+/// Shows one of the options, and all of them in a scrolling list while it is open: there can be
+/// more than fit in the window.
+priv fn App.draw_picker(a: App, mut v: ui.View<Msg>, key: str, none: str, options: Vec<str>, selected: Option<u64>, picker: Picker) {
+    let open = a.open_picker == .Some(picker)
+    ui.kit.select(mut v, key, none, options, selected, false, THEME, Msg.Toggle(picker), { i => Msg.Pick { picker, option: i } })
+    if !open { return }
+    let height = (std.num.min(options.len(), 7) * 32).to_f32()
+    v.scroll("options", ui.Box { h: .Fixed(height), gap: 2.0 }) { mut v =>
+        for i in 0..options.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(30.0) }) { mut v =>
+                let kind: ui.kit.ButtonKind = if selected == .Some(i) { .Secondary } else { .Ghost }
+                ui.kit.button(mut v, "option", options[i], ui.kit.ButtonStyle { kind, size: .Sm, fill: true }, THEME, Msg.Pick { picker, option: i })
+            }
+        }
+    }
+}
+
+priv fn draw_field(mut v: ui.View<Msg>, key: str, label: str, value: str, field: Field) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.text("label", label, quiet(mut v))
+        v.field("input", label, value, ui.FieldSpec { style: field_style(mut v, "input", value == "") }, { move text => Msg.Edit { field, text: move text } })
+    }
+}
+
+/// An empty field shows its label, which should not look like something that was typed.
+priv fn field_style(mut v: ui.View<Msg>, key: str, empty: bool) -> ui.StyleId {
+    let t = ui.Theme.dark()
+    let id = v.scope_id().child(key)
+    v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0)
+        radius: 6.0
+        focus_for: id
+        bg: .Some(t.bg)
+        color: .Some(if empty { t.muted.with_alpha(0.5) } else { t.text })
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+}
+
+priv fn quiet(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(ui.Theme.dark().muted) })
+}
+
+priv fn plain(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ui.Theme.dark().text) })
 }
