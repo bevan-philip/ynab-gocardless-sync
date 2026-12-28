@@ -8,7 +8,7 @@ from uuid import UUID
 
 import click
 
-from .config import Config, save_config
+from .config import Config
 from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
 from .ledger import ImportedTransaction, State, number, reconcile
@@ -70,7 +70,8 @@ def sync_transactions(config: Config) -> SyncResult:
     with GoCardlessClient(*gocardless_credentials) as gocardless, YNABClient(api_key) as ynab:
         services = _Services(gocardless, ynab, TransactionStore(), plan_id, ynab.get_currency(plan_id))
         for bank_account_id, ynab_account_id in mappings.items():
-            since = _fetch_from(config, ynab_account_id)
+            last_sync = services.store.last_sync(ynab_account_id, config.sync_start_date)
+            since = _fetch_from(config.sync_start_date, last_sync)
             click.echo(f"Fetching transactions for account {bank_account_id} since {since}")
             try:
                 imported = _sync_account(services, bank_account_id, ynab_account_id, since)
@@ -82,7 +83,7 @@ def sync_transactions(config: Config) -> SyncResult:
                 result.failures.append(f"{bank_account_id}: {e.message}")
                 continue
             if imported is None:
-                if ynab_account_id not in config.account_last_sync:
+                if not last_sync:
                     # The bank may not have caught up with the new connection. From
                     # today on, the lookback would miss most of what it adds later.
                     continue
@@ -91,8 +92,7 @@ def sync_transactions(config: Config) -> SyncResult:
             result.duplicates += imported.duplicates
             result.updated += imported.updated
             result.deleted += imported.deleted
-            config.account_last_sync[ynab_account_id] = date.today()
-            save_config(config)
+            services.store.record_sync(ynab_account_id, config.sync_start_date, date.today())
     return result
 
 
@@ -105,14 +105,10 @@ def _access_expired(error: SyncError) -> bool:
     )
 
 
-def _fetch_from(config: Config, ynab_account_id: str) -> date:
-    # Keyed by YNAB account because bank account ids can change on reconnecting.
+def _fetch_from(start_date: date, last_sync: date | None) -> date:
     # Never earlier than the start date: transactions from before it may be in
     # YNAB without an import id.
-    last = config.account_last_sync.get(ynab_account_id)
-    if not last:
-        return config.sync_start_date
-    return max(config.sync_start_date, last - LOOKBACK)
+    return max(start_date, last_sync - LOOKBACK) if last_sync else start_date
 
 
 def _sync_account(services: _Services, bank_account_id: str, ynab_account_id: str, since: date) -> SyncResult | None:

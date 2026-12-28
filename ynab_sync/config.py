@@ -1,4 +1,4 @@
-"""The user's settings, credentials and sync state, kept in one YAML file."""
+"""The user's settings and credentials, kept in one YAML file."""
 
 import os
 import tempfile
@@ -55,7 +55,6 @@ class Config:
     ynab: YNABConfig = field(default_factory=YNABConfig)
     gocardless: GoCardlessConfig = field(default_factory=GoCardlessConfig)
     account_mappings: dict[str, str] = field(default_factory=dict)  # Bank account to YNAB account
-    account_last_sync: dict[str, date] = field(default_factory=dict)  # By YNAB account
 
     def current_mappings(self) -> dict[str, str]:
         """Get the account mappings, or raise SyncError if they are not for the current bank connection."""
@@ -93,13 +92,11 @@ def load_config() -> Config:
     # last_sync was a single date for all accounts. Where it had got to is where
     # syncing now starts.
     start = content.get("sync_start_date") or content.get("last_sync")
-    last_syncs = _section(content.get("account_last_sync"), "account_last_sync")
     return Config(
         ynab=YNABConfig(**{key: ynab.get(key) for key in _names(YNABConfig)}),
         gocardless=GoCardlessConfig(**{key: gocardless.get(key) for key in _names(GoCardlessConfig)}),
         sync_start_date=_date(start) if start else date.today() - timedelta(days=7),
         account_mappings=_texts(content.get("account_mappings"), "account_mappings"),
-        account_last_sync={account: _date(day) for account, day in last_syncs.items() if day},
     )
 
 
@@ -143,7 +140,6 @@ def save_config(config: Config) -> None:
         "gocardless": _without_missing(config.gocardless),
         "sync_start_date": config.sync_start_date.isoformat(),
         "account_mappings": config.account_mappings,
-        "account_last_sync": {account: day.isoformat() for account, day in config.account_last_sync.items()},
     }
     ensure_config_dir()
     target = CONFIG_FILE.resolve()  # Keep a symlinked config a symlink

@@ -74,14 +74,11 @@ def configure() -> None:
     gocardless.secret_key = _prompt_secret("GoCardless Secret Key", gocardless.secret_key)
 
     click.echo("\n=== Sync Configuration ===")
-    start_date = click.prompt(
+    config.sync_start_date = click.prompt(
         "Import transactions from (YYYY-MM-DD)",
         default=config.sync_start_date.isoformat(),
         value_proc=_parse_date,
     )
-    if start_date != config.sync_start_date:
-        config.sync_start_date = start_date
-        config.account_last_sync = {}  # Start again from the new date
 
     save_config(config)
     click.echo("\nConfiguration saved successfully!")

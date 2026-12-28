@@ -97,7 +97,7 @@ def test_configure_from_scratch(run, read_config):
 
 
 def test_configure_keeps_current_values_without_showing_secrets(run, write_config, read_config):
-    write_config(account_last_sync={YNAB_A: "2026-02-01"}, ynab={"api_key": "hunter2", "budget_id": "plan-1"})
+    write_config(ynab={"api_key": "hunter2", "budget_id": "plan-1"})
     before = read_config()
 
     result = run("configure", input="\n" * 5)
@@ -107,12 +107,15 @@ def test_configure_keeps_current_values_without_showing_secrets(run, write_confi
     assert read_config() == before
 
 
-def test_changing_the_start_date_syncs_again_from_there(run, write_config, read_config):
-    write_config(account_last_sync={YNAB_A: "2026-02-01"})
+def test_changing_the_start_date_syncs_again_from_there(run, write_config, gocardless):
+    write_config()
+    gocardless.accounts[BANK_A] = [booked("2026-01-02", "-5.00")]
+    run("sync")
 
     run("configure", input="\n" * 4 + "2025-12-01\n")
+    run("sync")
 
-    assert read_config()["account_last_sync"] == {}
+    assert gocardless.requests[-1][2] == {"date_from": "2025-12-01"}
 
 
 def test_add_connection_keeps_a_live_connection_by_default(run, write_config, read_config, gocardless):

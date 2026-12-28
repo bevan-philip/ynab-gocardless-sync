@@ -65,7 +65,7 @@ It exits with an error if any account could not be synced, so it can be used fro
 ## Security note
 These files are stored unencrypted on disk, readable only by your user:
 - `~/.ynab_sync/config.yaml` holds your API keys.
-- `~/.ynab_sync/transactions.db` holds the transactions that were imported. Keep it: without it, sync cannot tell what your bank has changed, and may import some recent transactions again.
+- `~/.ynab_sync/transactions.db` holds the transactions that were imported, and when each account was last synced. Keep it: without it, sync starts again from your start date, cannot tell what your bank has changed, and may import some transactions again.
 
 ## FAQ
 ### Can I sync multiple banks?

@@ -27,6 +27,7 @@ from tests.conftest import (
 )
 from ynab_sync import sync, transactions
 from ynab_sync.config import Config, GoCardlessConfig, YNABConfig
+from ynab_sync.store import TransactionStore
 
 # Few enough that transactions often look the same, and all within the lookback, even some days later
 DAYS_AGO = st.integers(0, 9)
@@ -231,7 +232,7 @@ class SyncMachine(RuleBasedStateMachine):
 
     def asked_for(self):
         """Get what the bank lists of the days that the next sync asks for."""
-        last = self.config.account_last_sync.get(YNAB_A)
+        last = TransactionStore().last_sync(YNAB_A, self.config.sync_start_date)
         since = (last - timedelta(days=14)).isoformat() if last else ""
         return [p for p in self.listed if p.date >= max(since, str(self.config.sync_start_date))]
 

@@ -59,15 +59,12 @@ def test_invalid_config_is_reported_without_quoting_it(config_file):
 @pytest.mark.parametrize("written", ["2025-03-09", "'2025-03-09'", "2025-03-09 12:30:00"])
 def test_dates_need_no_quotes(config_file, written):
     config_file.parent.mkdir()
-    config_file.write_text(f"sync_start_date: {written}\naccount_last_sync:\n  account: {written}\n  other:\n")
+    config_file.write_text(f"sync_start_date: {written}\n")
 
-    config = load_config()
-
-    assert config.sync_start_date == date(2025, 3, 9)
-    assert config.account_last_sync == {"account": date(2025, 3, 9)}
+    assert load_config().sync_start_date == date(2025, 3, 9)
 
 
-@pytest.mark.parametrize("content", ["sync_start_date: soon", "account_last_sync: {account: 9}"])
+@pytest.mark.parametrize("content", ["sync_start_date: soon", "sync_start_date: 9"])
 def test_invalid_dates_are_reported(config_file, content):
     config_file.parent.mkdir()
     config_file.write_text(content)
@@ -102,7 +99,6 @@ def test_everything_that_is_saved_is_loaded_again(config_file):
         ynab=YNABConfig(api_key="key", budget_id="plan"),
         gocardless=GoCardlessConfig("id", "key", "bank", "new", "old"),
         account_mappings={"bank account": "ynab account"},
-        account_last_sync={"ynab account": date(2026, 2, 1)},
     )
 
     save_config(config)
