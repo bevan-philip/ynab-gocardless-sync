@@ -6,6 +6,7 @@ published schemas.
 """
 
 import json
+import ssl
 from collections import Counter
 from pathlib import Path
 
@@ -56,6 +57,8 @@ def reply(status, name, body):
 def gocardless_error(status, summary, detail, **fields):
     return status, {"summary": summary, "detail": detail, "status_code": status, **fields}
 
+
+SSL_CONTEXT = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 BANK_A = "11111111-0000-4000-8000-000000000000"
 BANK_B = "22222222-0000-4000-8000-000000000000"
@@ -267,6 +270,8 @@ def route_http(monkeypatch, gocardless, ynab):
         return hosts[request.url.host](request)
 
     monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", handle)
+    # Never used, but each client would spend most of a sync loading certificates into its own
+    monkeypatch.setattr(ssl, "create_default_context", lambda *args, **kwargs: SSL_CONTEXT)
 
 
 def keep_files_in(monkeypatch, directory):
