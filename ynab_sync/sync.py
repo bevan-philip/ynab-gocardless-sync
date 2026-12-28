@@ -37,6 +37,17 @@ class SyncResult:
     failures: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _Services:
+    """What syncing an account needs, whichever account it is."""
+
+    gocardless: GoCardlessClient
+    ynab: YNABClient
+    store: TransactionStore
+    plan_id: str
+    currency: str | None
+
+
 def sync_transactions(config: Config) -> SyncResult:
     """Sync every mapped account, saving progress after each one.
 
@@ -56,16 +67,13 @@ def sync_transactions(config: Config) -> SyncResult:
         )
 
     result = SyncResult()
-    store = TransactionStore()
     with GoCardlessClient(*gocardless_credentials) as gocardless, YNABClient(api_key) as ynab:
-        currency = ynab.get_currency(plan_id)
+        services = _Services(gocardless, ynab, TransactionStore(), plan_id, ynab.get_currency(plan_id))
         for bank_account_id, ynab_account_id in mappings.items():
             since = _fetch_from(config, ynab_account_id)
             click.echo(f"Fetching transactions for account {bank_account_id} since {since}")
             try:
-                imported = _sync_account(
-                    gocardless, ynab, store, plan_id, currency, bank_account_id, ynab_account_id, since
-                )
+                imported = _sync_account(services, bank_account_id, ynab_account_id, since)
             except SyncError as e:
                 if _access_expired(e):
                     raise SyncError(
@@ -107,28 +115,21 @@ def _fetch_from(config: Config, ynab_account_id: str) -> date:
     return max(config.sync_start_date, last - LOOKBACK)
 
 
-def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in the loop above
-    gocardless: GoCardlessClient,
-    ynab: YNABClient,
-    store: TransactionStore,
-    plan_id: str,
-    currency: str | None,
-    bank_account_id: str,
-    ynab_account_id: str,
-    since: date,
-) -> SyncResult | None:
+def _sync_account(services: _Services, bank_account_id: str, ynab_account_id: str, since: date) -> SyncResult | None:
     """Sync one account. Returns None if the bank listed nothing for it."""
+    ynab, plan_id = services.ynab, services.plan_id
     try:
         account_id = UUID(ynab_account_id)
     except ValueError:
         raise SyncError(
             f"{ynab_account_id!r} is not a YNAB account ID. Run 'ynab-sync map-accounts' to fix this."
         ) from None
-    booked = read_bank_transactions(gocardless.get_booked_transactions(bank_account_id, date_from=since), currency)
+    listed = services.gocardless.get_booked_transactions(bank_account_id, date_from=since)
+    booked = read_bank_transactions(listed, services.currency)
     if not booked:
         return None  # Even if there were some before: too much to delete on the strength of nothing
 
-    imported = store.load(ynab_account_id)
+    imported = services.store.load(ynab_account_id)
     changes = reconcile(imported, booked, bank_account_id, since)
     existing = {}
     leftover = [txn for txn in imported if txn.state == State.SUPERSEDED]  # By a sync that then failed
@@ -152,7 +153,7 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
         deleted = _delete(ynab, plan_id, existing, changes.withdrawn)
         _delete(ynab, plan_id, existing, leftover + [known for known, _ in splits])
     finally:
-        store.save(ynab_account_id, imported)
+        services.store.save(ynab_account_id, imported)
 
     return SyncResult(
         added=created.added,
