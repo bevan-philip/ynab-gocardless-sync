@@ -1,66 +1,58 @@
+"""The user's settings, credentials and sync state, kept in one YAML file."""
+
 import os
-import yaml
-import keyring
-from datetime import datetime, timedelta, UTC
+import tempfile
+from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .errors import SyncError
 
 CONFIG_DIR = Path.home() / ".ynab_sync"
 CONFIG_FILE = CONFIG_DIR / "config.yaml"
 
-def ensure_config_dir():
-    """Ensure the configuration directory exists."""
+
+def ensure_config_dir() -> None:
+    """Ensure the configuration directory exists and only the user can enter it."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_DIR.chmod(0o700)
 
-def load_config():
-    """Load configuration from file and keyring."""
-    ensure_config_dir()
-    
-    if not CONFIG_FILE.exists():
-        return {
-            "last_sync": (datetime.now(UTC) - timedelta(days=7)).date().isoformat(),
-            "ynab": {
-                "budget_id": None,
-                "account_id": None,
-            }
-        }
-    
-    with open(CONFIG_FILE) as f:
-        config = yaml.safe_load(f)
 
-    # Load sensitive data from keyring
-    # config["ynab"]["api_key"] = keyring.get_password("ynab", "api_key")
-    # config["gocardless"] = {
-    #     "token": keyring.get_password("gocardless", "token")
-    # }
+def load_config() -> dict[str, Any]:
+    """Load the configuration, filling in whatever is missing."""
+    try:
+        config = yaml.safe_load(CONFIG_FILE.read_text())
+    except FileNotFoundError:
+        config = None
+    except yaml.YAMLError as e:
+        # Not the parser's message: it quotes the file, which holds credentials
+        raise SyncError(f"{CONFIG_FILE} is not valid YAML. Fix it, or delete it to start again.") from e
 
+    config = config or {}
+    for section in ("ynab", "gocardless"):
+        config[section] = config.get(section) or {}
+    # last_sync was a single date for all accounts. Where it had got to is where
+    # syncing now starts.
+    if "last_sync" in config:
+        config.setdefault("sync_start_date", str(config.pop("last_sync"))[:10])
+    config.setdefault("sync_start_date", (date.today() - timedelta(days=7)).isoformat())
+    config["account_last_sync"] = config.get("account_last_sync") or {}
     return config
 
-def save_config(config):
-    """Save configuration to file and keyring."""
-    ensure_config_dir()
-    
-    # Extract sensitive data before saving to file
-    # ynab_api_key = config["ynab"].pop("api_key", None)
-    # gocardless_token = config["gocardless"].pop("token", None)
-    
-    # Save non-sensitive data to file
-    with open(CONFIG_FILE, "w") as f:
-        yaml.safe_dump(config, f)
-    
-    # Save sensitive data to keyring
-    # if ynab_api_key:
-    #     keyring.set_password("ynab", "api_key", ynab_api_key)
-    # if gocardless_token:
-    #     keyring.set_password("gocardless", "token", gocardless_token)
-    
-    # # Restore sensitive data in config dict
-    # if ynab_api_key:
-    #     config["ynab"]["api_key"] = ynab_api_key
-    # if gocardless_token:
-    #     config["gocardless"]["token"] = gocardless_token
 
-def update_last_sync():
-    """Update the last sync time in the configuration."""
-    config = load_config()
-    config["last_sync"] = datetime.now(UTC).date().isoformat()
-    save_config(config) 
+def save_config(config: dict[str, Any]) -> None:
+    """Replace the configuration file in one step, readable only by the user."""
+    ensure_config_dir()
+    target = CONFIG_FILE.resolve()  # Keep a symlinked config a symlink
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".config-")  # Created with mode 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            yaml.safe_dump(config, f)
+            f.flush()
+            os.fsync(f.fileno())
+        Path(temporary).replace(target)
+    except BaseException:
+        Path(temporary).unlink()
+        raise

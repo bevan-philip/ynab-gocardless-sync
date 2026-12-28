@@ -1,0 +1,225 @@
+import httpx2
+import pytest
+from click.testing import CliRunner
+
+from tests.conftest import (
+    BANK_A,
+    BANK_B,
+    BANK_NEW,
+    NEW_REQUISITION,
+    REQUISITION,
+    YNAB_A,
+    gocardless_error,
+)
+from ynab_sync import cli
+
+
+def test_help_lists_every_command():
+    result = CliRunner().invoke(cli, ["--help"])
+
+    assert result.exit_code == 0
+    for command in ("configure", "list-institutions", "add-connection", "map-accounts", "sync"):
+        assert command in result.output
+
+
+def test_commands_authenticate_with_gocardless(run, write_config, gocardless):
+    write_config(gocardless={"requisition_id": None})
+    gocardless.link(NEW_REQUISITION, [])
+
+    assert "CHASE_GB" in run("list-institutions").output
+    assert "https://bank.example/" + NEW_REQUISITION in run("add-connection", input="gb\n1\n").output
+
+
+def test_map_accounts_makes_several_requests_on_one_client(run, write_config, read_config, gocardless):
+    write_config(account_mappings=None)
+    gocardless.accounts = {BANK_A: [], BANK_B: []}
+    gocardless.link(REQUISITION, [BANK_A, BANK_B])
+
+    result = run("map-accounts", input=f"{YNAB_A}\nunmapped\n")
+
+    assert result.exit_code == 0, result.output
+    assert read_config()["account_mappings"] == {BANK_A: YNAB_A, BANK_B: "unmapped"}
+    assert [path for _, path, _ in gocardless.requests].count("token/new/") == 1
+
+
+def test_errors_show_the_reason_but_not_the_response(run, write_config, gocardless):
+    write_config()
+    gocardless.errors[f"accounts/{BANK_A}"] = gocardless_error(
+        429, "Rate limit exceeded", "Try again in 60 seconds", account="secret"
+    )
+
+    result = run("sync")
+
+    assert result.exit_code == 1
+    assert "GoCardless returned 429: Try again in 60 seconds" in result.output
+    assert "secret" not in result.output and f"{BANK_A}/" not in result.output
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx2.Response(502, text="<html>Bad gateway</html>"),
+        httpx2.Response(520, text="Not a standard status"),
+        httpx2.Response(204),
+        httpx2.Response(200, text="<html>Maintenance</html>"),
+        httpx2.Response(200, json=[{"unexpected": True}]),
+    ],
+)
+def test_unexpected_responses_are_errors_not_tracebacks(run, write_config, gocardless, monkeypatch, response):
+    write_config()
+    monkeypatch.setattr(
+        type(gocardless),
+        "__call__",
+        lambda self, request: (
+            httpx2.Response(200, json={"access": "gc-token"}) if "token" in request.url.path else response
+        ),
+    )
+
+    result = run("list-institutions")
+
+    assert result.exit_code == 1 and result.output.startswith("Error: GoCardless")
+
+
+def test_configure_from_scratch(run, read_config):
+    result = run("configure", input="ynab-key\nplan-1\nid\nkey\nyesterday\n2026-01-01\n")
+
+    assert result.exit_code == 0, result.output
+    assert "is not a date" in result.output
+    config = read_config()
+    assert config["ynab"] == {"api_key": "ynab-key", "budget_id": "plan-1"}
+    assert config["gocardless"] == {"secret_id": "id", "secret_key": "key"}
+    assert config["sync_start_date"] == "2026-01-01"
+
+
+def test_configure_keeps_current_values_without_showing_secrets(run, write_config, read_config):
+    write_config(account_last_sync={YNAB_A: "2026-02-01"}, ynab={"api_key": "hunter2", "budget_id": "plan-1"})
+    before = read_config()
+
+    result = run("configure", input="\n" * 5)
+
+    assert result.exit_code == 0, result.output
+    assert "hunter2" not in result.output
+    assert read_config() == before
+
+
+def test_changing_the_start_date_syncs_again_from_there(run, write_config, read_config):
+    write_config(account_last_sync={YNAB_A: "2026-02-01"})
+
+    run("configure", input="\n" * 4 + "2025-12-01\n")
+
+    assert read_config()["account_last_sync"] == {}
+
+
+def test_add_connection_keeps_a_live_connection_by_default(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.link(REQUISITION, [BANK_A])
+
+    result = run("add-connection", input="\n")
+
+    assert "Using existing bank connection" in result.output
+    assert read_config()["gocardless"]["requisition_id"] == REQUISITION
+
+
+def test_add_connection_replaces_an_expired_connection(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.link(REQUISITION, [BANK_A], status="EX")
+
+    result = run("add-connection", input="gb\n1\n")
+
+    assert "has expired" in result.output
+    assert read_config()["gocardless"]["requisition_id"] == NEW_REQUISITION
+    assert read_config()["account_mappings"] == {BANK_A: YNAB_A}
+
+
+def test_add_connection_does_not_discard_a_connection_it_cannot_check(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.errors[f"requisitions/{REQUISITION}"] = gocardless_error(
+        503, "Service unavailable", "Institution service unavailable."
+    )
+    before = read_config()
+
+    result = run("add-connection", input="gb\n1\n")
+
+    assert result.exit_code == 1 and "503" in result.output
+    assert read_config() == before
+
+
+def test_aborting_a_new_connection_keeps_the_old_one(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.link(REQUISITION, [BANK_A])
+    before = read_config()
+
+    assert run("add-connection", input="y\n").exit_code == 1
+    assert read_config() == before
+
+
+def test_map_accounts_describes_accounts_and_keeps_mappings_on_enter(run, write_config, read_config, gocardless):
+    write_config()
+    gocardless.accounts = {BANK_A: []}
+    gocardless.link(REQUISITION, [BANK_A])
+
+    result = run("map-accounts", input="\n")
+
+    assert "Name: Current account" in result.output and "Balance: 12.34 GBP" in result.output
+    assert read_config()["account_mappings"] == {BANK_A: YNAB_A}
+
+
+def test_map_accounts_drops_accounts_of_the_previous_connection(run, write_config, read_config, gocardless):
+    write_config(gocardless={"requisition_id": NEW_REQUISITION})
+    gocardless.accounts = {BANK_NEW: []}
+    gocardless.link(NEW_REQUISITION, [BANK_NEW])
+
+    run("map-accounts", input=f"{YNAB_A}\n")
+
+    assert read_config()["account_mappings"] == {BANK_NEW: YNAB_A}
+
+
+def test_map_accounts_rejects_unusable_ids(run, write_config, read_config, gocardless):
+    write_config(account_mappings=None)
+    gocardless.accounts = {BANK_A: [], BANK_B: []}
+    gocardless.link(REQUISITION, [BANK_A, BANK_B])
+
+    result = run("map-accounts", input=f"Current\n{YNAB_A}\n{YNAB_A}\nunmapped\n")
+
+    assert "looks like" in result.output and "already mapped" in result.output
+    assert read_config()["account_mappings"] == {BANK_A: YNAB_A, BANK_B: "unmapped"}
+
+
+def test_map_accounts_works_when_the_bank_limits_details(run, write_config, gocardless):
+    write_config()
+    gocardless.accounts = {BANK_A: []}
+    gocardless.link(REQUISITION, [BANK_A])
+    limit = gocardless_error(429, "Rate limit exceeded", "Try again in 60 seconds")
+    gocardless.errors = {f"accounts/{BANK_A}/details": limit, f"accounts/{BANK_A}/balances": limit}
+
+    result = run("map-accounts", input="\n")
+
+    assert result.exit_code == 0 and "Name: Sam" in result.output
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"ynab": {}},
+        {"gocardless": {"secret_id": None}},
+        {"gocardless": {"requisition_id": None}},
+        {"account_mappings": None},
+    ],
+)
+def test_sync_fails_when_setup_is_incomplete(run, write_config, missing):
+    write_config(**missing)
+
+    result = run("sync")
+
+    assert result.exit_code == 1
+    assert "Please run 'ynab-sync" in result.output
+
+
+def test_verbose_shows_requests_but_not_credentials(run, write_config, gocardless):
+    write_config()
+
+    assert "institutions/" not in run("list-institutions").output
+    output = run("-vv", "list-institutions").output
+
+    assert "institutions/" in output
+    assert "gc-token" not in output
