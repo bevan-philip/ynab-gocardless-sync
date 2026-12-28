@@ -103,11 +103,18 @@ Syncing continues from where the old version left off. Duplicates that are alrea
 
 ## Development
 
-Run the tests:
+GitHub Actions runs these checks on pull requests and pushes to `main`:
 
 ```bash
+uv sync --locked
+uv run ruff check
+uv run ruff format --check
+uv run ty check
 uv run pytest
+uv build
 ```
+
+After a successful push to `main`, download the wheel and source archive from the `ynab-chase-sync` artifact on the workflow run's summary page.
 
 The API clients in `ynab_sync/ynab_api` and `ynab_sync/gocardless_api` are generated from the schemas in `schema/`. To update them, replace a schema with the current one from [YNAB](https://api.ynab.com) or [GoCardless](https://bankaccountdata.gocardless.com/api/v2/swagger.json), and run:
 
