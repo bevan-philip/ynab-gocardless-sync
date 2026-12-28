@@ -49,25 +49,44 @@ pub struct BankCredentials {
 }
 
 pub fn Config.bank_credentials(c: Config) -> BankCredentials fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    if c.secret_id == "" || c.secret_key == "" { fail SyncError.new("Enter your GoCardless secrets in Settings first.") }
+    BankCredentials { secret_id: c.secret_id.clone(), secret_key: c.secret_key.clone() }
 }
 
 pub fn Config.budget(c: Config) -> Budget fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    if c.ynab_key == "" { fail SyncError.new("Enter your YNAB API key in Settings first.") }
+    if c.plan_id == "" { fail SyncError.new("Choose your YNAB plan in Settings first.") }
+    Budget { key: c.ynab_key.clone(), plan_id: c.plan_id.clone() }
 }
 
 /// The ID of the bank connection.
 pub fn Config.connection(c: Config) -> str fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    if c.connection_id == "" { fail SyncError.new("Connect to your bank first.") }
+    c.connection_id.clone()
 }
 
 /// The mappings of the accounts to sync, if they are for the current bank connection.
 pub fn Config.synced(c: Config) -> Vec<Mapping> fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let connection = c.connection()?
+    if c.mappings.len() == 0 { fail SyncError.new("Choose where your bank accounts go in Accounts first.") }
+    if c.mapped_connection_id != connection {
+        fail SyncError.new("You have connected to your bank again since you chose where its accounts go. Check them in Accounts first.")
+    }
+    let synced = [m.clone() for m in c.mappings if m.is_synced()]
+    // Import IDs are only unique within one bank account, so two that feed one YNAB account would
+    // hide each other's transactions.
+    if shared_target(synced) is .Some(id) {
+        fail SyncError.new("More than one bank account goes to the YNAB account $id. Choose another for one of them in Accounts.")
+    }
+    synced
 }
 
 /// The YNAB account that more than one bank account goes to, if there is one.
 pub fn shared_target(mappings: Vec<Mapping>) -> Option<str> {
+    let seen: Set<str> = Set.new()
+    for m in mappings {
+        if m.is_synced() && !seen.insert(m.ynab_account_id.clone()) { return .Some(m.ynab_account_id.clone()) }
+    }
     .None
 }
 
@@ -75,15 +94,158 @@ pub fn config_path(dir: str) -> str { std.path.join(dir, "config.toml") }
 
 /// Loads the configuration, filling in whatever is missing.
 pub fn load_config(dir: str) -> Config needs { std.sys.Clock, std.sys.Fs } fails { SyncError } {
-    Config { start_date: days_before(today()?, 7) }
+    let path = config_path(dir)
+    let content = parse_config(path, read_or_empty(path)?)?
+    let ynab = texts(path, content, "ynab")?
+    let gocardless = texts(path, content, "gocardless")?
+    let names = texts(path, content, "account_names")?
+    Config {
+        start_date: match content.get("sync_start_date") {
+            .Some(value) => start_date(path, value)?,
+            .None => days_before(today()?, 7),
+        },
+        ynab_key: text(ynab, "api_key"),
+        plan_id: text(ynab, "budget_id"),
+        secret_id: text(gocardless, "secret_id"),
+        secret_key: text(gocardless, "secret_key"),
+        institution_id: text(gocardless, "institution_id"),
+        connection_id: text(gocardless, "requisition_id"),
+        mapped_connection_id: text(gocardless, "mapped_requisition_id"),
+        mappings: [
+            Mapping { bank_account_id: key.clone(), ynab_account_id: value.clone(), name: text(names, key) }
+            for (key, value) in texts(path, content, "account_mappings")?
+        ],
+    }
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } fails { SyncError } {
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    } catch {
+        std.sys.IoError { kind, .. } => fail SyncError.new("Could not read $path: $kind"),
+        std.Malformed { .. } => fail invalid_toml(path),
+    }
+}
+
+priv fn parse_config(path: str, content: str) -> toml.Value fails { SyncError } {
+    try {
+        toml.parse(content)?
+    } catch {
+        toml.Error { .. } => fail invalid_toml(path),
+    }
+}
+
+/// Leaves out the parser's message: it can quote the file, which holds credentials.
+priv fn invalid_toml(path: str) -> SyncError {
+    SyncError.new("$path is not valid TOML. Fix it, or delete it to start again.")
+}
+
+/// Reads a table that holds only text, in the order of the file.
+priv fn texts(path: str, content: toml.Value, name: str) -> Vec<(str, str)> fails { SyncError } {
+    let found: Vec<(str, str)> = []
+    let .Some(table) = content.get(name) else { return found }
+    let .Table(entries) = table else { fail SyncError.new("$path has something other than a table for $name") }
+    for entry in entries {
+        // Not shown, as it may be a credential
+        let .Str(value) = entry.value else {
+            fail SyncError.new("$path has a value for ${entry.key} in $name that is not text. Put it in quotes.")
+        }
+        found.push((entry.key.clone(), value.clone()))
+    }
+    found
+}
+
+priv fn text(table: Vec<(str, str)>, key: str) -> str {
+    for (k, value) in table {
+        if k == key { return value.clone() }
+    }
+    ""
+}
+
+/// TOML has dates, but one in quotes is just as clear.
+priv fn start_date(path: str, value: toml.Value) -> std.time.Date fails { SyncError } {
+    let given = match value {
+        .Str(v) => v.clone(),
+        .DateTime { raw, .. } => raw.clone(),
+        _ => "",
+    }
+    let .Some(date) = date_prefix(given) else {
+        fail SyncError.new("$path has a sync_start_date that is not like 2023-01-01")
+    }
+    date
 }
 
 /// Replaces the configuration file in one step, readable only by the user. Keeps the comments in it.
 pub fn save_config(dir: str, config: Config) needs { std.sys.Fs } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let path = config_path(dir)
+    let content = read_or_empty(path)?
+    let old = parse_config(path, content)?
+
+    let updated = try {
+        toml.edit(content, config_edits(config, old).view_of())?
+    } catch {
+        toml.EditError.Conflict { path: key, .. } | toml.EditError.NotFound { path: key } => fail SyncError.new("Could not change $key in $path"),
+        toml.EditError.Parse { .. } => fail invalid_toml(path),
+    }
+    write_private(dir, path, updated)?
+}
+
+/// The edits that make a file hold this configuration and nothing else in the tables it uses.
+priv fn config_edits(config: Config, old: toml.Value) -> Vec<toml.EditOp> {
+    let edits: Vec<toml.EditOp> = [.Set { path: "sync_start_date", raw_value: "${config.start_date}", as_string: false }]
+    push_table(mut edits, old, "ynab", [("api_key", config.ynab_key.clone()), ("budget_id", config.plan_id.clone())])
+    push_table(mut edits, old, "gocardless", [
+        ("secret_id", config.secret_id.clone()),
+        ("secret_key", config.secret_key.clone()),
+        ("institution_id", config.institution_id.clone()),
+        ("requisition_id", config.connection_id.clone()),
+        ("mapped_requisition_id", config.mapped_connection_id.clone()),
+    ])
+    push_table(mut edits, old, "account_mappings", [(m.bank_account_id.clone(), m.ynab_account_id.clone()) for m in config.mappings])
+    push_table(mut edits, old, "account_names", [(m.bank_account_id.clone(), m.name.clone()) for m in config.mappings])
+    edits
+}
+
+priv fn push_table(mut edits: Vec<toml.EditOp>, old: toml.Value, name: str, content: Vec<(str, str)>) {
+    if old.get(name) is .Some(.Table(entries)) {
+        for entry in entries {
+            if text(content, entry.key) == "" { edits.push(.Del { path: toml_path(name, entry.key), if_exists: true }) }
+        }
+    }
+    for (key, value) in content {
+        if value != "" { edits.push(.Set { path: toml_path(name, key), raw_value: value.clone(), as_string: true }) }
+    }
+}
+
+priv fn toml_path(table: str, key: str) -> str {
+    "$table.${toml.format_toml_string(key)}"
 }
 
 /// Ensures that the directory exists. It is created so that only the user can enter it.
 pub fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR_MODE)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail SyncError.new("Could not create $dir: $kind"),
+    }
+}
+
+/// Replaces a file in one step, so that a failure leaves the old one.
+priv fn write_private(dir: str, path: str, content: str) needs { std.sys.Fs } fails { SyncError } {
+    ensure_private_dir(dir)?
+    try {
+        let target = if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path.clone() } // Keep a symlink a symlink
+        restrict(target)? // Writing keeps the permissions that the old file has
+        std.sys.Fs.write(target, std.bytes.of_str(content))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail SyncError.new("Could not save $path: $kind"),
+    }
+}
+
+/// Ensures that a file exists, and that only the user can read it.
+pub fn restrict(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, PRIVATE_FILE_MODE)?
+    let set = try std.sys.set_file_mode(fd, PRIVATE_FILE_MODE)
+    std.sys.close_quiet(move fd)
+    set?
 }
