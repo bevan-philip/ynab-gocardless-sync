@@ -1,0 +1,396 @@
+namespace ynab_sync
+
+fn two_accounts() -> Config { Config { mappings: [mapping(BANK_A, YNAB_A), mapping(BANK_B, YNAB_B)], ..ready() } }
+
+fn begin() needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock.TestControl } fails { SyncError } {
+    set_today(day(TODAY))
+    prepare_store()?
+}
+
+fn days_ago(days: i64) -> str { "${days_before(day(TODAY), days)}" }
+
+/// What the user was told since the last time this was asked.
+fn new_notices() -> str needs { Fake } {
+    let w = Fake.world()
+    let text = std.text.join(w.notices, "\n")
+    w.notices = []
+    Fake.put(w)
+    text
+}
+
+test "a sync adds transactions" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        bank_lists(BANK_A, [booked("2026-01-02", "-5.00"), booked("2026-01-03", "7.50")])
+        assert sync_all(ready())? == SyncResult { added: 2 }
+        assert amounts() == [-5000, 7500]
+    } }
+}
+
+test "errors from YNAB are reported" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        bank_lists(BANK_A, [booked("2026-01-02", "-5.00")])
+        Fake.put(World { refuses_to_add_to: YNAB_A, ..Fake.world() })
+        let result = sync_all(ready())?
+        assert result.failures.len() == 1
+        assert result.failures[0].ends_with("YNAB returned 429: Try again later")
+        assert !result.access_expired
+    } }
+}
+
+test "syncing again adds nothing" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        bank_lists(BANK_A, [booked(TODAY, "-5.00"), booked(TODAY, "-5.00")])
+        let _ = sync_all(ready())?
+        assert sync_all(ready())? == SyncResult { duplicates: 2 }
+        assert amounts() == [-5000, -5000]
+    } }
+}
+
+test "payees stay right when the bank adds a twin" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        let cafe = booked(TODAY, "-5.00", pair("creditorName", "Cafe"))
+        let bakery = booked(TODAY, "-5.00", pair("creditorName", "Bakery"))
+        bank_lists(BANK_A, [cafe.clone()])
+        let _ = sync_all(ready())?
+        bank_lists(BANK_A, [bakery, cafe])
+        let _ = sync_all(ready())?
+        assert [row.payee.clone() for row in Fake.world().rows] == ["Cafe", "Bakery"]
+    } }
+}
+
+test "adopts what was imported before the database was lost" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        let twin = booked(TODAY, "-5.00")
+        bank_lists(BANK_A, [twin.clone(), twin.clone()])
+        let _ = sync_all(ready())?
+        forget()?
+        assert sync_all(ready())? == SyncResult { duplicates: 2 }
+        bank_lists(BANK_A, [twin.clone(), twin.clone(), twin.clone()])
+        let _ = sync_all(ready())?
+        assert amounts() == [-5000, -5000, -5000]
+    } }
+}
+
+const OTHER: str = "-1.00"
+
+fn first(on: str, amount: str) -> str { booked(on, amount, pair("transactionId", "1")) }
+
+/// Syncs two transactions that the bank lists: -5.00 with an ID, and -1.00.
+fn import_two() -> Config needs { Api, Progress, Fake, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Clock.TestControl } fails { SyncError } {
+    begin()?
+    let config = ready(days_ago(10))
+    bank_lists(BANK_A, [first(days_ago(3), "-5.00"), booked(days_ago(3), OTHER)])
+    let _ = sync_all(config)?
+    config
+}
+
+test "deletes what the bank withdrew" {
+    provide { std.sys.Host } { provide { Outside } {
+        let config = import_two()?
+        bank_lists(BANK_A, [booked(days_ago(3), OTHER)])
+        assert sync_all(config)?.deleted == 1
+        assert amounts() == [-1000]
+        assert sync_all(config)?.deleted == 0
+
+        bank_lists(BANK_A, [first(days_ago(3), "-5.00"), booked(days_ago(3), OTHER)])
+        let _ = sync_all(config)?
+        assert amounts() == [-1000, -5000]
+    } }
+}
+
+test "updates what the bank changed, and keeps the rest" {
+    provide { std.sys.Host } { provide { Outside } {
+        let config = import_two()?
+        change_row(0) { mut r =>
+            r.memo = "Lunch"
+            r.approved = true
+            r.date = days_ago(4)
+        }
+        let before = Fake.world().rows[0].clone()
+        bank_lists(BANK_A, [first(days_ago(3), "-6.00"), booked(days_ago(3), OTHER)])
+        assert sync_all(config)? == SyncResult { updated: 1, duplicates: 2 }
+        assert Fake.world().rows[0] == Row { amount: -6000, ..before.clone() } // Not the date, which the user chose
+
+        bank_lists(BANK_A, [first(days_ago(2), "-6.00"), booked(days_ago(3), OTHER)])
+        let _ = sync_all(config)?
+        assert Fake.world().rows[0] == Row { amount: -6000, date: days_ago(2), ..before.clone() }
+        assert sync_all(config)?.updated == 0
+        assert amounts() == [-6000, -1000]
+
+        bank_lists(BANK_A, [booked(days_ago(3), OTHER)])
+        let _ = sync_all(config)?
+        assert amounts() == [-1000]
+    } }
+}
+
+test "changes to reconciled transactions are only reported, once" {
+    provide { std.sys.Host } { provide { Outside } {
+        let config = import_two()?
+        change_row(0) { mut r => r.cleared = "reconciled" }
+        bank_lists(BANK_A, [first(days_ago(3), "-6.00"), booked(days_ago(3), OTHER)])
+        let _ = sync_all(config)?
+        assert new_notices().contains("(-5.00) to")
+        let _ = sync_all(config)?
+        assert new_notices() == ""
+        assert amounts() == [-5000, -1000]
+    } }
+}
+
+test "changes do not bring back what the user deleted" {
+    provide { std.sys.Host } { provide { Outside } {
+        let config = import_two()?
+        change_row(0) { mut r => r.deleted = true }
+        bank_lists(BANK_A, [first(days_ago(3), "-6.00"), booked(days_ago(3), OTHER)])
+        let _ = sync_all(config)?
+        assert amounts() == [-1000]
+    } }
+}
+
+test "changed splits are replaced, even if YNAB fails halfway" {
+    for failure in ["", "add", "delete"] {
+        provide { std.sys.Host } { provide { Outside } {
+            let config = import_two()?
+            change_row(0) { mut r => r.parts = [Part {}, Part {}] }
+            bank_lists(BANK_A, [first(days_ago(3), "-6.00"), booked(days_ago(3), OTHER)])
+            if failure != "" {
+                Fake.put(World { refuses_to_add_to: if failure == "add" { YNAB_A } else { "" }, refuses_to_delete: failure == "delete", ..Fake.world() })
+                assert sync_all(config)?.failures.len() == 1
+                everything_works()
+            }
+            let result = sync_all(config)?
+            assert result.failures == [] && result.deleted == 0
+            let told = new_notices()
+            assert told.contains("Please split it again") && !told.contains("no longer lists")
+            assert sync_all(config)?.deleted == 0
+            assert amounts() == [-1000, -6000]
+        } }
+    }
+}
+
+test "a failed replacement is repeated" {
+    provide { std.sys.Host } { provide { Outside } {
+        let config = import_two()?
+        bank_lists(BANK_A, [booked(days_ago(2), "-5.00"), booked(days_ago(3), OTHER)])
+        Fake.put(World { refuses_to_add_to: YNAB_A, ..Fake.world() })
+        assert sync_all(config)?.failures.len() == 1
+        everything_works()
+        assert sync_all(config)?.failures == []
+        assert amounts() == [-1000, -5000]
+    } }
+}
+
+test "accepts that the user deleted it first" {
+    provide { std.sys.Host } { provide { Outside } {
+        let config = import_two()?
+        bank_lists(BANK_A, [booked(days_ago(3), OTHER)])
+        change_row(0) { mut r => r.deleted = true }
+        assert sync_all(config)? == SyncResult { duplicates: 1 }
+        assert amounts() == [-1000]
+    } }
+}
+
+test "keeps and reports reconciled transactions that the bank withdrew" {
+    provide { std.sys.Host } { provide { Outside } {
+        let config = import_two()?
+        bank_lists(BANK_A, [booked(days_ago(3), OTHER)])
+        change_row(0) { mut r => r.cleared = "reconciled" }
+        let _ = sync_all(config)?
+        let told = new_notices()
+        assert told.contains("no longer lists 'Shop'") && told.contains("(-5.00)")
+        assert amounts() == [-5000, -1000]
+    } }
+}
+
+test "an empty list deletes nothing" {
+    provide { std.sys.Host } { provide { Outside } {
+        let config = import_two()?
+        bank_lists(BANK_A, [])
+        let _ = sync_all(config)?
+        assert amounts() == [-5000, -1000]
+    } }
+}
+
+test "trying again after one account failed does not duplicate" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        let config = two_accounts()
+        bank_lists(BANK_A, [booked(TODAY, "-1.00")])
+        bank_lists(BANK_B, [booked(TODAY, "-2.00")])
+        Fake.put(World { refuses_to_add_to: YNAB_A, ..Fake.world() })
+        assert sync_all(config)?.failures.len() == 1
+        assert last_sync(YNAB_A, config.start_date)? is .None
+        assert last_sync(YNAB_B, config.start_date)? == .Some(day(TODAY))
+
+        everything_works()
+        assert sync_all(config)?.failures == []
+        assert amounts() == [-1000]
+        assert amounts(YNAB_B) == [-2000]
+    } }
+}
+
+test "transactions that the bank adds late are imported" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        let config = ready(days_ago(60))
+        record_sync(YNAB_A, config.start_date, day(days_ago(1)))?
+        bank_lists(BANK_A, [booked(days_ago(10), "-5.00"), booked(days_ago(30), "-9.00")])
+        let _ = sync_all(config)?
+        assert amounts() == [-5000]
+    } }
+}
+
+test "starts again from the start date until the bank lists something" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        let config = ready(days_ago(60))
+        bank_lists(BANK_A, [])
+        assert sync_all(config)? == SyncResult {}
+        assert last_sync(YNAB_A, config.start_date)? is .None
+
+        bank_lists(BANK_A, [booked(days_ago(30), "-9.00")])
+        let _ = sync_all(config)?
+        assert amounts() == [-9000]
+        assert last_sync(YNAB_A, config.start_date)? == .Some(day(TODAY))
+    } }
+}
+
+test "an empty list later on still counts as synced" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        let config = ready(days_ago(60))
+        record_sync(YNAB_A, config.start_date, day(days_ago(20)))?
+        bank_lists(BANK_A, [])
+        let _ = sync_all(config)?
+        assert last_sync(YNAB_A, config.start_date)? == .Some(day(TODAY))
+    } }
+}
+
+test "never fetches from before the start date" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        let config = ready(days_ago(3))
+        record_sync(YNAB_A, config.start_date, day(days_ago(1)))?
+        bank_lists(BANK_A, [])
+        let _ = sync_all(config)?
+        let requests = Fake.world().requests
+        assert requests[requests.len() - 1].ends_with("date_from=${days_ago(3)}")
+    } }
+}
+
+test "a new start date syncs again from there" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        bank_lists(BANK_A, [booked(days_ago(1), "-5.00")])
+        let _ = sync_all(ready())?
+        let _ = sync_all(ready("2025-12-01"))?
+        let requests = Fake.world().requests
+        assert requests[requests.len() - 1].ends_with("date_from=2025-12-01")
+    } }
+}
+
+fn count_requests(part: str) -> u64 needs { Fake } {
+    [r.clone() for r in Fake.world().requests if r.contains(part)].len()
+}
+
+test "expired access stops the sync, and says so" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        bank_fails("/accounts/", FakeError { status: 401, detail: "Access has expired", kind: "AccessExpiredError" })
+        let result = sync_all(two_accounts())?
+        assert result.access_expired
+        assert result.failures.len() == 1 && result.failures[0].contains("Access has expired")
+        assert count_requests("Get /accounts/") == 1
+        assert last_sync(YNAB_A, day("2026-01-01"))? is .None
+    } }
+}
+
+test "a closed account does not stop the others" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        bank_lists(BANK_B, [booked(TODAY, "-2.00")])
+        bank_fails("/accounts/$BANK_A", FakeError { status: 401, detail: "Account no longer exists.", kind: "AccountInactiveError" })
+        let result = sync_all(two_accounts())?
+        assert !result.access_expired && result.failures.len() == 1
+        assert result.failures[0].contains("Account no longer exists.")
+        assert amounts(YNAB_B) == [-2000]
+    } }
+}
+
+test "half an emoji does not stop the sync" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        bank_lists(BANK_A, [booked(TODAY, "-5.00", r#""creditorName":"Cafe \ud83c","transactionId":"1\ud83c""#)])
+        assert sync_all(ready())?.added == 1
+        assert sync_all(ready())?.added == 0
+        assert Fake.world().rows[0].payee == "Cafe \u{fffd}"
+    } }
+}
+
+test "an unreadable transaction only stops its own account" {
+    for unreadable in [booked("soon", "-1.00"), booked(TODAY, "NaN")] {
+        provide { std.sys.Host } { provide { Outside } {
+            begin()?
+            bank_lists(BANK_A, [booked(TODAY, "-1.00")])
+            bank_lists(BANK_B, [booked(TODAY, "-2.00")])
+            let _ = sync_all(two_accounts())?
+
+            bank_lists(BANK_A, [unreadable.clone()])
+            bank_lists(BANK_B, [booked(TODAY, "-2.00"), booked(TODAY, "-3.00")])
+            let result = sync_all(two_accounts())?
+            assert result.failures.len() == 1 && result.failures[0].contains("transaction with a")
+            assert amounts() == [-1000] // Not taken for withdrawn
+            assert amounts(YNAB_B) == [-2000, -3000]
+        } }
+    }
+}
+
+test "refuses two bank accounts in one YNAB account" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        let config = Config { mappings: [mapping(BANK_A, YNAB_A), mapping(BANK_B, YNAB_A)], ..ready() }
+        assert error_of(try sync_all(config)).starts_with("More than one bank account")
+        assert Fake.world().requests == []
+    } }
+}
+
+test "refuses transactions in another currency" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        Fake.put(World { currency: "EUR", ..Fake.world() })
+        bank_lists(BANK_A, [booked(TODAY, "-5.00")])
+        let result = sync_all(ready())?
+        assert result.failures[0].contains("GBP") && result.failures[0].contains("EUR")
+        assert amounts() == []
+    } }
+}
+
+test "syncs when the plan has no currency" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        Fake.put(World { currency: "", ..Fake.world() })
+        bank_lists(BANK_A, [booked(TODAY, "-5.00")])
+        assert sync_all(ready())? == SyncResult { added: 1 }
+    } }
+}
+
+test "a sync needs everything to be set up, and asks nobody before that" {
+    provide { std.sys.Host } { provide { Outside } {
+        begin()?
+        for (config, hint) in [
+            (Config { ynab_key: "", ..ready() }, "Settings"),
+            (Config { plan_id: "", ..ready() }, "Settings"),
+            (Config { secret_id: "", ..ready() }, "Settings"),
+            (Config { connection_id: "", ..ready() }, "Connect to your bank"),
+            (Config { mappings: [], ..ready() }, "Accounts"),
+            (Config { mapped_connection_id: "old", ..ready() }, "Accounts"),
+        ] {
+            assert error_of(try sync_all(config)).contains(hint)
+        }
+        assert Fake.world().requests == []
+    } }
+}

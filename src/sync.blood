@@ -1,6 +1,14 @@
 /// Copies transactions from each mapped bank account into YNAB.
 namespace ynab_sync
 
+/// Banks can add transactions days after the date they carry. Import IDs make it safe to fetch
+/// days that have been synced before.
+const LOOKBACK_DAYS: i64 = 14
+
+/// How much earlier the user may have dated a transaction in YNAB than the bank did, for it still
+/// to be found there.
+const USER_MOVED_DAYS: i64 = 365
+
 /// How the user hears about what a job is doing.
 pub shareable service Progress {
     /// Shows what is happening now.
@@ -26,5 +34,181 @@ pub struct SyncResult {
 /// An account that fails does not stop the others. Expired bank access does, because it affects
 /// all accounts and GoCardless suspends those that keep failing.
 pub fn sync_all(config: Config) -> SyncResult needs { Api, Progress, sql.Db, std.sys.Clock } fails { SyncError } {
-    fail SyncError.new("Not implemented yet")
+    let budget = config.budget()?
+    let credentials = config.bank_credentials()?
+    let mappings = config.synced()?
+    let day = today()?
+
+    Progress.step("Signing in")
+    let currency = budget.currency()?
+    let bank = Bank.sign_in(credentials)?
+
+    let result = SyncResult {}
+    for mapping in mappings {
+        let last = last_sync(mapping.ynab_account_id, config.start_date)?
+        let since = fetch_from(config.start_date, last)
+        Progress.step("Syncing ${mapping.label()} since $since")
+        match try sync_account(bank, budget, currency, mapping, since, day) {
+            .Ok(.Some(one)) => {
+                result.added += one.added
+                result.duplicates += one.duplicates
+                result.updated += one.updated
+                result.deleted += one.deleted
+            }
+            .Ok(.None) => {
+                // The bank may not have caught up with the new connection. From today on, the
+                // lookback would miss most of what it adds later.
+                if last is .None { continue }
+            }
+            .Err(e) => {
+                result.failures.push("${mapping.label()}: ${e.message}")
+                if e.access_expired() {
+                    result.access_expired = true
+                    break
+                }
+                continue
+            }
+        }
+        record_sync(mapping.ynab_account_id, config.start_date, day)?
+    }
+    result
+}
+
+/// Never earlier than the start date: transactions from before it may be in YNAB without an import ID.
+priv fn fetch_from(start_date: std.time.Date, last: Option<std.time.Date>) -> std.time.Date {
+    let .Some(day) = last else { return start_date }
+    let earlier = days_before(day, LOOKBACK_DAYS)
+    if earlier > start_date { earlier } else { start_date }
+}
+
+/// Syncs one account. Returns `None` if the bank listed nothing for it.
+priv fn sync_account(
+    bank: Bank,
+    budget: Budget,
+    currency: Option<str>,
+    mapping: Mapping,
+    since: std.time.Date,
+    day: std.time.Date,
+) -> Option<SyncResult> needs { Api, Progress, sql.Db } fails { SyncError } {
+    if (try std.Uuid.parse(mapping.ynab_account_id)).ok() is .None {
+        fail SyncError.new("${mapping.ynab_account_id} is not a YNAB account ID. Choose the account again in Accounts.")
+    }
+    let booked = read_statement(bank.booked(mapping.bank_account_id, since)?, currency, day)?
+    if booked.len() == 0 { return .None } // Even if there were some before: too much to delete on the strength of nothing
+
+    let imported = load_imported(mapping.ynab_account_id)?
+    // By a sync that then failed
+    let leftover = [i for i in 0..imported.len() if imported[i].state is .Superseded]
+    let changes = reconcile(mut imported, booked, mapping.bank_account_id, since)
+    let existing = if changes.withdrawn.len() + changes.changed.len() + leftover.len() > 0 {
+        budget.imported(mapping.ynab_account_id, days_before(since, USER_MOVED_DAYS))?
+    } else {
+        Map.new()
+    }
+
+    let result = SyncResult {}
+    // If a step fails, those before it are still saved: the bank may list something else by the
+    // next sync, which has to start from what is in YNAB.
+    let applied = try apply(budget, mapping, changes, leftover, existing, mut imported, mut result)
+    save_imported(mapping.ynab_account_id, imported)?
+    applied?
+    result.duplicates += booked.len() - changes.new.len()
+    .Some(result)
+}
+
+/// Makes the changes in YNAB. Each is only recorded in `imported` once YNAB has accepted it.
+priv fn apply(
+    budget: Budget,
+    mapping: Mapping,
+    changes: Changes,
+    leftover: Vec<u64>,
+    existing: Map<str, Existing>,
+    mut imported: Vec<Imported>,
+    mut result: SyncResult,
+) needs { Api, Progress } fails { SyncError } {
+    let account = mapping.bank_account_id
+    let updates: Vec<ynab.SaveTransactionWithIdOrImportId> = []
+    let updated: Vec<Change> = []
+    let splits: Vec<Change> = []
+    for change in changes.changed {
+        let known = imported[change.known].clone()
+        let what = "The bank changed ${describe(known.seen)} to ${change.now.date} (${money(change.now.amount)})."
+        match existing.get_cloned(known.import_id) {
+            .Some(found) => {
+                if found.locked {
+                    Progress.notice("$what It was kept as it is in YNAB because it is reconciled or a transfer. Please check it.")
+                    imported[change.known].update(change.now, account)
+                } else if found.split {
+                    splits.push(change.clone())
+                } else {
+                    // Only what the bank changed, as the user may have changed the other
+                    updates.push(ynab.SaveTransactionWithIdOrImportId {
+                        id: found.id.clone(),
+                        date: if change.now.date != known.seen.date { .Some("${change.now.date}") } else { .None },
+                        amount: if change.now.amount != known.seen.amount { .Some(change.now.amount) } else { .None },
+                        approved: found.approved, // YNAB can be read as saying that leaving this out clears it
+                    })
+                    updated.push(change.clone())
+                }
+            }
+            .None => imported[change.known].update(change.now, account) // The user has deleted it
+        }
+    }
+
+    // YNAB cannot change a split, so it is replaced
+    let taken = imported.clone()
+    for known in changes.new { taken.push(known.clone()) }
+    let new = changes.new.clone()
+    for known in number([change.now.clone() for change in splits], taken, account) { new.push(known.clone()) }
+    if new.len() > 0 {
+        let created = budget.add([to_new_transaction(known, mapping.ynab_account_id) for known in new])?
+        result.added = created
+        // YNAB can only have fewer new ones than were sent
+        result.duplicates = if created < new.len() { new.len() - created } else { 0 }
+    }
+    for known in new { imported.push(known.clone()) }
+    for change in splits {
+        let what = "The bank changed ${describe(imported[change.known].seen)} to ${change.now.date} (${money(change.now.amount)})."
+        Progress.notice("$what It was replaced in YNAB, which cannot change splits. Please split it again.")
+        imported[change.known].supersede()
+    }
+
+    if updates.len() > 0 { budget.update(updates)? }
+    for change in updated { imported[change.known].update(change.now, account) }
+    result.updated = updated.len()
+
+    for i in changes.withdrawn {
+        if delete(budget, existing, mut imported[i])? { result.deleted += 1 }
+    }
+    // These are replaced, which the user does not see as deleted
+    for i in leftover { let _ = delete(budget, existing, mut imported[i])? }
+    for change in splits { let _ = delete(budget, existing, mut imported[change.known])? }
+}
+
+/// Deletes a transaction from YNAB, except where that would upset something else there. Returns
+/// whether it did.
+priv fn delete(budget: Budget, existing: Map<str, Existing>, mut known: Imported) -> bool needs { Api, Progress } fails { SyncError } {
+    let .Some(found) = existing.get_view(known.import_id) else {
+        known.remove() // The user has deleted it
+        return false
+    }
+    if found.locked {
+        Progress.notice("The bank no longer lists ${describe(known.seen)}. It was kept in YNAB because it is reconciled or a transfer. Please check it.")
+        return false
+    }
+    budget.delete(found.id)?
+    known.remove()
+    true
+}
+
+priv fn describe(txn: BankTransaction) -> str {
+    "'${txn.payee}' of ${txn.date} (${money(txn.amount)})"
+}
+
+/// Milliunits as an amount with two decimals, such as `-12.34`.
+priv fn money(amount: i64) -> str {
+    let sign = if amount < 0 { "-" } else { "" }
+    let hundredths = (amount.unsigned_abs() + 5) / 10
+    let cents = hundredths % 100
+    "$sign${hundredths / 100}.${if cents < 10 { "0" } else { "" }}$cents"
 }
