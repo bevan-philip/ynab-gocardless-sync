@@ -1,4 +1,4 @@
-"""The tables of the database. Changing one also takes a migration."""
+"""The tables of the database. After changing one, generate a migration as the README describes."""
 
 from datetime import date
 from typing import Any, ClassVar, override

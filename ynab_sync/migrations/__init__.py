@@ -1,33 +1,23 @@
-"""Brings a database up to date with the tables."""
+"""Brings a database up to date with the tables, using Alembic."""
 
+from alembic import command
+from alembic.config import Config
+from alembic.util import CommandError
 from sqlalchemy import Connection
 
 from ynab_sync.errors import SyncError
 
-# Each brings a database to the next version
-MIGRATIONS = [
-    """
-CREATE TABLE imported_transaction (
-    ynab_account_id TEXT NOT NULL,
-    import_id TEXT NOT NULL,
-    date TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    payee TEXT NOT NULL,
-    bank_id TEXT,
-    bank_account_id TEXT NOT NULL,
-    removed INTEGER NOT NULL,
-    PRIMARY KEY (ynab_account_id, import_id)
-) STRICT;
-""",
-    "ALTER TABLE imported_transaction ADD COLUMN replaced INTEGER NOT NULL DEFAULT 0;",
-]
-
 
 def upgrade(connection: Connection) -> None:
     """Apply the migrations a database does not have yet, as part of the connection's transaction."""
-    version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
-    if version > len(MIGRATIONS):
-        raise SyncError(f"{connection.engine.url.database} was written by a newer version of ynab-sync")
-    for number, migration in enumerate(MIGRATIONS[version:], version + 1):
-        connection.exec_driver_sql(migration)
-        connection.exec_driver_sql(f"PRAGMA user_version = {number}")
+    config = Config()
+    config.set_main_option("script_location", "ynab_sync:migrations")
+    config.attributes["connection"] = connection
+    try:
+        # Before Alembic, this was the number of migrations applied. They are now the revisions 0001 and 0002.
+        if version := connection.exec_driver_sql("PRAGMA user_version").scalar_one():
+            command.stamp(config, f"{version:04}")
+            connection.exec_driver_sql("PRAGMA user_version = 0")
+        command.upgrade(config, "head")
+    except CommandError as e:  # It does not know the database's revision
+        raise SyncError(f"{connection.engine.url.database} was written by a newer version of ynab-sync") from e
