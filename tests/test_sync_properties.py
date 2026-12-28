@@ -9,9 +9,9 @@ from typing import override
 import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, rule
+from hypothesis.stateful import RuleBasedStateMachine, precondition, rule
 
-from tests.conftest import BANK_A, YNAB_A, FakeGoCardless, FakeYNAB, booked, keep_files_in, route_http
+from tests.conftest import BANK_A, BANK_NEW, YNAB_A, FakeGoCardless, FakeYNAB, booked, keep_files_in, route_http
 from ynab_sync.sync import sync_transactions
 
 # Few enough that transactions often look the same, and all within the lookback
@@ -21,11 +21,17 @@ AMOUNTS = st.sampled_from([-5000, -6000, 7500])
 
 @dataclass(eq=False)
 class Purchase:
-    """A transaction as the bank has it now."""
+    """A transaction as the bank has it now, and whether the user deleted it from YNAB."""
 
     id: str  # Also its payee, to find it in YNAB
     date: str
     amount: int
+    deleted: bool = False
+
+
+def one_of(purchases):
+    """Draw from the machine's purchases, in a rule that only runs when there are any."""
+    return st.runner().flatmap(lambda machine: st.sampled_from(purchases(machine)))
 
 
 class SyncMachine(RuleBasedStateMachine):
@@ -73,6 +79,44 @@ class SyncMachine(RuleBasedStateMachine):
         self.known.append(purchase)
         self.listed.insert(position, purchase)
 
+    @precondition(lambda self: self.listed)
+    @rule(purchase=one_of(lambda self: self.listed), days_ago=DAYS_AGO, amount=AMOUNTS)
+    def change(self, purchase, days_ago, amount):
+        purchase.date, purchase.amount = self.day(days_ago), amount
+
+    @precondition(lambda self: self.known)
+    @rule(purchase=one_of(lambda self: self.known))
+    def withdraw_or_restore(self, purchase):
+        if purchase in self.listed:
+            self.listed.remove(purchase)
+        else:
+            self.listed.append(purchase)
+
+    # What the user does in YNAB
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()), memo=st.sampled_from(["Lunch", "Gift"]))
+    def annotate(self, purchase, memo):
+        self.row(purchase)["memo"] = memo
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()))
+    def split(self, purchase):
+        row = self.row(purchase)
+        part = {"transaction_id": row["id"], "amount": 0, "deleted": False}
+        row["subtransactions"] = [{**part, "id": "s0"}, {**part, "id": "s1"}]
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()))
+    def reconcile(self, purchase):
+        self.row(purchase)["cleared"] = "reconciled"
+
+    @precondition(lambda self: self.in_ynab())
+    @rule(purchase=one_of(lambda self: self.in_ynab()))
+    def delete(self, purchase):
+        self.ynab.delete(self.row(purchase)["id"])
+        purchase.deleted = True
+
     # Syncing
 
     @rule()
@@ -80,6 +124,15 @@ class SyncMachine(RuleBasedStateMachine):
         expected = self.expected()
         assert not self.run_sync().failures
         assert self.contents() == expected
+
+    @precondition(lambda self: self.listed)
+    @rule()
+    def reconnect(self):
+        """Get a new account id for the same bank account."""
+        self.sync()
+        self.bank_account = BANK_NEW if self.bank_account == BANK_A else BANK_A
+        self.config["account_mappings"] = {self.bank_account: YNAB_A}
+        self.sync()
 
     def run_sync(self):
         self.gocardless.accounts = {
@@ -89,6 +142,16 @@ class SyncMachine(RuleBasedStateMachine):
             ]
         }
         return sync_transactions(self.config)
+
+    def has_outdated_split(self, purchase):
+        """Whether it is a split that a sync has to replace, because YNAB cannot change those."""
+        row = self.row(purchase)
+        return (
+            row is not None
+            and bool(row.get("subtransactions"))
+            and row["cleared"] != "reconciled"
+            and (row["date"], row["amount"]) != (purchase.date, purchase.amount)
+        )
 
     def in_ynab(self):
         return [p for p in self.known if self.row(p)]
@@ -100,7 +163,20 @@ class SyncMachine(RuleBasedStateMachine):
 
     def expected(self):
         """Work out what YNAB should hold after a sync. To be called right before one."""
-        return {p.id: (p.date, p.amount, None) for p in self.known}
+        expected = self.contents()
+        if not self.listed:
+            return expected
+        for purchase in self.known:
+            row = self.row(purchase) or {}
+            if row.get("cleared") == "reconciled":
+                continue
+            if purchase not in self.listed:
+                expected.pop(purchase.id, None)
+                purchase.deleted = False  # Should it come back, it is a new one
+            elif not purchase.deleted:
+                memo = None if self.has_outdated_split(purchase) else row.get("memo")
+                expected[purchase.id] = (purchase.date, purchase.amount, memo)
+        return expected
 
 
 TestSync = SyncMachine.TestCase
