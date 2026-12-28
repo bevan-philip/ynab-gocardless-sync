@@ -43,12 +43,13 @@ class SyncMachine(RuleBasedStateMachine):
         self.today = date.today()
         self.gocardless = FakeGoCardless()
         self.ynab = FakeYNAB()
+        self.writes_left = None  # Until YNAB starts to fail
         self.bank_account = BANK_A
         self.known = []
         self.listed = []  # By the bank, in its order
 
         keep_files_in(self.monkeypatch, Path(self.directory.name))
-        route_http(self.monkeypatch, self.gocardless, self.ynab)
+        route_http(self.monkeypatch, self.gocardless, self.unreliable_ynab)
         self.config = {
             "sync_start_date": self.day(30),
             "ynab": {"api_key": "ynab-key", "budget_id": "plan-1"},
@@ -64,6 +65,13 @@ class SyncMachine(RuleBasedStateMachine):
 
     def day(self, days_ago):
         return (self.today - timedelta(days=days_ago)).isoformat()
+
+    def unreliable_ynab(self, request):
+        if request.method != "GET" and self.writes_left is not None:
+            if not self.writes_left:
+                return FakeYNAB.error(429, "Try again later")
+            self.writes_left -= 1
+        return self.ynab(request)
 
     def row(self, purchase):
         """Get its row in YNAB, if it has one."""
@@ -122,6 +130,17 @@ class SyncMachine(RuleBasedStateMachine):
     @rule()
     def sync(self):
         expected = self.expected()
+        assert not self.run_sync().failures
+        assert self.contents() == expected
+
+    # Replacing two splits does not survive a failure in between: the first looks deleted by the user
+    @precondition(lambda self: sum(self.has_outdated_split(p) for p in self.listed) <= 1)
+    @rule(writes=st.integers(0, 4))
+    def sync_again_after_a_failure(self, writes):
+        expected = self.expected()
+        self.writes_left = writes
+        self.run_sync()
+        self.writes_left = None
         assert not self.run_sync().failures
         assert self.contents() == expected
 
