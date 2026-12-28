@@ -1,0 +1,389 @@
+/// Writes the API clients from the APIs' own OpenAPI schemas:
+///
+///     blood run src/generate_clients.blood
+///
+/// This works even while the rest of the app does not compile, as it uses nothing of it.
+///
+/// To call another endpoint, add it to `CLIENTS`. To use a new version of an API, replace its file
+/// in `schema/`. Never edit what this writes: a test checks that it is up to date.
+///
+/// The clients only have the fields that this app uses. Banks send all kinds of things in the
+/// others, and an answer is refused if any field in it is not what its type says.
+namespace ynab_sync.generate_clients
+
+pub struct Client {
+    /// Of the namespace, and of the variant of `Service` in lower case.
+    pub name: str
+    pub service: str
+    pub schema: str
+    /// The part of the paths that `Service.base_url` has already.
+    pub base_path: str = ""
+    pub operations: Vec<Operation>
+    /// The fields to have of each type. `!` marks those that the app cannot do without, or always
+    /// sends, where the schema makes them optional.
+    pub fields: Vec<(str, str)>
+}
+
+pub struct Operation {
+    /// Its `operationId`.
+    pub id: str
+    pub name: str
+    /// The parameters for the query, all of which are then always given.
+    pub query: Vec<str> = []
+    /// Whether the app does not need what the answer says.
+    pub ignore_answer: bool = false
+}
+
+pub fn clients() -> Vec<Client> {
+    [
+        Client {
+            name: "gocardless", service: "GoCardless", base_path: "/api/v2",
+            schema: "schema/gocardless-openapi.json", // https://bankaccountdata.gocardless.com/api/v2/swagger.json
+            operations: [
+                Operation { id: "Obtain new access/refresh token pair", name: "new_token" },
+                Operation { id: "retrieve all supported Institutions in a given country", name: "institutions", query: ["country"] },
+                Operation { id: "Create requisition", name: "create_requisition" },
+                Operation { id: "requisition by id", name: "requisition" },
+                Operation { id: "retrieve account metadata", name: "account" },
+                Operation { id: "retrieve account details", name: "account_details" },
+                Operation { id: "retrieve account balances", name: "account_balances" },
+                Operation { id: "retrieve account transactions", name: "account_transactions", query: ["date_from"] },
+            ],
+            fields: [
+                ("JWTObtainPairRequest", "secret_id secret_key"),
+                ("SpectacularJWTObtain", "access!"),
+                ("Integration", "id name transaction_total_days"),
+                ("RequisitionRequest", "redirect! institution_id"),
+                ("SpectacularRequisition", "id! status! link"),
+                ("Requisition", "id! status! link accounts"),
+                ("Account", "name owner_name iban bban"),
+                ("AccountDetail", "account"),
+                ("DetailSchema", "displayName name ownerName scan"),
+                ("AccountBalance", "balances"),
+                ("BalanceSchema", "balanceAmount referenceDate"),
+                ("BalanceAmountSchema", "amount currency"),
+                ("AccountTransactions", "transactions"),
+                ("BankTransaction", "booked"),
+                ("TransactionSchema", "transactionId bookingDate bookingDateTime valueDate valueDateTime transactionAmount! creditorName debtorName remittanceInformationUnstructured remittanceInformationUnstructuredArray"),
+                ("TransactionAmountSchema", "amount currency"),
+            ],
+        },
+        Client {
+            name: "ynab", service: "Ynab",
+            schema: "schema/ynab-openapi.json", // https://api.ynab.com
+            operations: [
+                Operation { id: "getPlans", name: "plans" },
+                Operation { id: "getAccounts", name: "accounts" },
+                Operation { id: "getPlanSettingsById", name: "plan_settings" },
+                Operation { id: "getTransactionsByAccount", name: "account_transactions", query: ["since_date"] },
+                Operation { id: "createTransaction", name: "create_transactions" },
+                Operation { id: "updateTransactions", name: "update_transactions", ignore_answer: true },
+                Operation { id: "deleteTransaction", name: "delete_transaction", ignore_answer: true },
+            ],
+            fields: [
+                ("PlanSummaryResponse", "data"),
+                ("PlanSummaryResponseData", "plans"),
+                ("PlanSummary", "id name"),
+                ("AccountsResponse", "data"),
+                ("AccountsResponseData", "accounts"),
+                ("Account", "id name closed deleted"),
+                ("PlanSettingsResponse", "data"),
+                ("PlanSettingsResponseData", "settings"),
+                ("PlanSettings", "currency_format"),
+                ("CurrencyFormat", "iso_code"),
+                ("TransactionsResponse", "data"),
+                ("TransactionsResponseData", "transactions"),
+                ("TransactionDetail", "id import_id approved cleared deleted transfer_account_id subtransactions"),
+                ("SubTransaction", "deleted transfer_account_id"),
+                ("PostTransactionsWrapper", "transactions!"),
+                ("NewTransaction", "account_id! date! amount! payee_name! cleared! import_id!"),
+                ("SaveTransactionsResponse", "data"),
+                ("SaveTransactionsResponseData", "transaction_ids"),
+                ("PatchTransactionsWrapper", "transactions"),
+                ("SaveTransactionWithIdOrImportId", "id! date amount approved!"),
+            ],
+        },
+    ]
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        for client in clients() {
+            try {
+                std.sys.Fs.write(client.path(), std.bytes.of_str(generate(client)?))?
+            } catch {
+                Unsupported { what } => return failed(client, what),
+                std.sys.IoError { kind, path, .. } => return failed(client, "$path: ${kind.message()}"),
+                std.Malformed { .. } => return failed(client, "${client.schema} is not text"),
+                std.json.Bad { .. } => return failed(client, "${client.schema} is not JSON"),
+            }
+        }
+        0
+    }
+}
+
+priv fn failed(client: Client, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Could not generate ${client.path()}: $why")
+    1
+}
+
+pub fn Client.path(c: Client) -> str { "src/${c.name}_client.blood" }
+
+/// Something in a schema that this cannot make a client from.
+@derive(Eq, Show)
+pub struct Unsupported { pub what: str }
+
+priv fn unsupported(what: str) -> Unsupported { Unsupported { what: what.clone() } }
+
+/// What the client's file should be.
+pub fn generate(client: Client) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, Unsupported } {
+    generate_from(client, std.json.Value.parse(std.sys.Fs.read_text(client.schema)?)?)?
+}
+
+pub fn generate_from(client: Client, schema: std.json.Value) -> str fails { Unsupported } {
+    let types = Types { schemas: part(part(schema, "components")?, "schemas")?.to_owned(), fields: client.fields.clone() }
+    let functions = [function(client, operation, schema, mut types)? for operation in client.operations]
+    for (name, _) in client.fields {
+        if !types.done.contains(name) { fail unsupported("$name is in `fields`, but no operation uses it") }
+    }
+    let head = """
+        /// The parts of the ${client.service} API that this app uses.
+        ///
+        /// Written by `blood run src/generate_clients.blood` from `${client.schema}`. Do not edit.
+        namespace ynab_sync.${client.name}
+        """.trim()
+    "$head\n\n${std.text.join(functions, "\n")}\n${std.text.join(types.written, "\n")}"
+}
+
+/// The types written so far, and what is needed to write more.
+priv struct Types {
+    schemas: std.json.Value
+    fields: Vec<(str, str)>
+    written: Vec<str> = []
+    /// Their names.
+    done: Vec<str> = []
+}
+
+/// A type in Blood, and whether the value can also be null.
+priv struct Kind { name: str, nullable: bool }
+
+priv fn function(client: Client, operation: Operation, schema: std.json.Value, mut types: Types) -> str fails { Unsupported } {
+    let (path, verb, found) = find(schema, operation.id)?
+    let parameters: Vec<str> = []
+    let filled = path.clone()
+    let query: Vec<str> = []
+    let asked: Vec<str> = []
+    let known = found.get_view("parameters")
+    if known is .Some(list) {
+        for i in 0..list.len() {
+            let p = item(list, i)?
+            let name = text(p, "name")?
+            let place = text(p, "in")?
+            let used = operation.query.contains(name)
+            if place != "path" && !used {
+                if p.get_view("required") is .Some(r) && r.as_bool() == .Some(true) { fail unsupported("${operation.id} needs $name") }
+                continue
+            }
+            let rule = part(p, "schema")?
+            if text(rule, "type")? != "string" { fail unsupported("$name of ${operation.id} is no string") }
+            let is_date = rule.get_view("format") is .Some(f) && f.as_str() == .Some("date")
+            let parameter = if is_date { "$name: std.time.Date" } else { "$name: str" }
+            let value = if is_date { "$$$name" } else { "$${ynab_sync.url_part($name)}" }
+            if place == "path" {
+                parameters.push(move parameter)
+                filled = filled.replace("{$name}", value)
+            } else {
+                asked.push(move parameter)
+                query.push("$name=$value")
+            }
+        }
+    }
+    if query.len() != operation.query.len() { fail unsupported("${operation.id} does not have all of these parameters: ${std.text.join(operation.query, ", ")}") }
+    if !filled.starts_with(client.base_path) { fail unsupported("$path does not start with ${client.base_path}") }
+    let address = filled[client.base_path.len()..filled.len()].clone()
+    if query.len() > 0 { address.push("?${std.text.join(query, "&")}") }
+
+    for parameter in asked { parameters.push(parameter.clone()) }
+
+    let body = ""
+    if found.get_view("requestBody") is .Some(sent) {
+        let kind = types.kind(json_schema(sent)?, "", true)?
+        parameters.push("body: ${kind.name}")
+        body = ", body: std.json.encode(body)"
+    }
+    let answer = if operation.ignore_answer { "std.json.Value" } else { types.kind(json_schema(success(found, operation.id)?)?, "", false)?.name }
+    let returns = if operation.ignore_answer { "" } else { " -> $answer" }
+    let start = if operation.ignore_answer { "let _ = " } else { "" }
+    let given = std.text.join(parameters, ", ")
+    let signature = "pub fn ${operation.name}(token: str${if given == "" { "" } else { ", $given" }})$returns needs { ynab_sync.Api } fails { ynab_sync.SyncError }"
+    let request = "ynab_sync.ApiRequest { service: .${client.service}, verb: .$verb, path: \"$address\", token: token.clone()$body }"
+    "${comment(found, "")}$signature {\n    ${start}ynab_sync.call<$answer>($request)?\n}\n"
+}
+
+/// The path and verb of an operation, and what the schema says about it.
+priv fn find(schema: std.json.Value, id: str) -> (str, str, std.json.Value) fails { Unsupported } {
+    let .Object { keys: paths, values: all } = part(schema, "paths")? else { fail unsupported("paths") }
+    for i in 0..paths.len() {
+        for (key, verb) in [("get", "Get"), ("post", "Post"), ("patch", "Patch"), ("delete", "Delete")] {
+            let .Some(found) = all.get(i).get_view(key) else { continue }
+            if found.get_view("operationId") is .Some(name) && name.as_str() == .Some(id.clone()) { return (paths.get(i).clone(), verb.clone(), found.to_owned()) }
+        }
+    }
+    fail unsupported("There is no operation $id")
+}
+
+/// The schema of what an operation answers if it succeeds.
+priv fn success(operation: std.json.Value, id: str) -> std.json.Value fails { Unsupported } {
+    let answers = part(operation, "responses")?
+    for status in ["200", "201"] {
+        if answers.get_view(status) is .Some(answer) { return answer.to_owned() }
+    }
+    fail unsupported("$id has no successful answer")
+}
+
+priv fn json_schema(message: std.json.Value) -> std.json.Value fails { Unsupported } {
+    part(part(part(message, "content")?, "application/json")?, "schema")?.to_owned()
+}
+
+/// The type for a schema, writing it first if it is a struct. `name` is for schemas without their own.
+priv fn Types.kind(mut t: Types, schema: std.json.Value, name: str, sent: bool) -> Kind fails { Unsupported } {
+    if schema.get_view("$$ref") is .Some(ref) {
+        let own = ref_name(ref)
+        let target = part(t.schemas, own)?.to_owned()
+        return t.kind(target, own, sent)?
+    }
+    let nullable = schema.get_view("nullable") is .Some(flag) && flag.as_bool() == .Some(true)
+    if schema.get_view("allOf") is .Some(parts) && parts.len() == 1 {
+        let inner = t.kind(item(parts, 0)?.to_owned(), name, sent)?
+        return Kind { name: inner.name, nullable: nullable || inner.nullable }
+    }
+    let types = names(schema)
+    if types.contains("null") { nullable = true }
+    let blood = if schema.get_view("allOf") is .Some(_) || schema.get_view("properties") is .Some(_) {
+        t.write(name, schema, sent)?
+        name.clone()
+    } else if types.contains("string") {
+        "str"
+    } else if types.contains("integer") {
+        "i64"
+    } else if types.contains("number") {
+        "f64"
+    } else if types.contains("boolean") {
+        "bool"
+    } else if types.contains("array") {
+        let inner = t.kind(part(schema, "items")?.to_owned(), "${name}Item", sent)?
+        if inner.nullable { "Vec<Option<${inner.name}>>" } else { "Vec<${inner.name}>" }
+    } else {
+        fail unsupported("$name has a type that is not known")
+    }
+    Kind { name: blood, nullable }
+}
+
+/// The `type` of a schema, which can be a list.
+priv fn names(schema: std.json.Value) -> Vec<str> {
+    let .Some(given) = schema.get_view("type") else { return [] }
+    if given.as_str() is .Some(one) { return [one] }
+    let all: Vec<str> = []
+    for i in 0..given.len() {
+        if given.at_view(i) is .Some(one) && one.as_str() is .Some(name) { all.push(name) }
+    }
+    all
+}
+
+/// The properties of an object, including those of the schemas it is made of, and which are required.
+priv struct Properties { found: Vec<(str, std.json.Value)> = [], required: Vec<str> = [] }
+
+priv fn Types.collect(t: Types, schema: std.json.Value, mut into: Properties) fails { Unsupported } {
+    if schema.get_view("$$ref") is .Some(ref) {
+        t.collect(part(t.schemas, ref_name(ref))?, mut into)?
+    }
+    if schema.get_view("allOf") is .Some(parts) {
+        for i in 0..parts.len() { t.collect(item(parts, i)?, mut into)? }
+    }
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { into.found.push((keys.get(i).clone(), values.get(i).clone())) }
+    }
+    if schema.get_view("required") is .Some(list) {
+        for i in 0..list.len() { into.required.push(item(list, i)?.as_str() ?? "") }
+    }
+}
+
+priv fn Types.write(mut t: Types, name: str, schema: std.json.Value, sent: bool) fails { Unsupported } {
+    if t.done.contains(name) { return }
+    t.done.push(name.clone())
+    let wanted = ""
+    for (of, fields) in t.fields { if of == name { wanted = fields.clone() } }
+    if wanted == "" { fail unsupported("Add to `fields` what the app uses of $name") }
+    let all = Properties {}
+    t.collect(schema, mut all)?
+
+    let lines = ""
+    for marked in std.text.split(wanted, " ") {
+        let always = marked.ends_with("!")
+        let field = if always { marked[0..marked.len() - 1].clone() } else { marked.clone() }
+        let rule: Option<std.json.Value> = .None
+        for (key, value) in all.found { if key == field { rule = .Some(value.clone()) } }
+        let .Some(property) = rule else { fail unsupported("$name has no $field") }
+        let kind = t.kind(property, "$name${capitalised(field)}", sent)?
+        let optional = !always && (kind.nullable || !all.required.contains(field))
+        let own_name = snake_case(field)
+        let options: Vec<str> = []
+        if own_name != field { options.push("rename: \"$field\"") }
+        if optional && sent { options.push("omit_empty: true") }
+        lines.push(comment(property, "    "))
+        lines.push("    ")
+        if options.len() > 0 { lines.push("@std.Json(${std.text.join(options, ", ")}) ") }
+        lines.push("pub $own_name: ${if optional { "Option<${kind.name}>" } else { kind.name }}\n")
+    }
+    t.written.push("${comment(schema, "")}@derive(std.Json, Eq)\npub struct $name {\n$lines}\n")
+}
+
+priv fn capitalised(name: str) -> str { "${name[0..1].upper()}${name[1..name.len()]}" }
+
+priv fn snake_case(name: str) -> str {
+    let snake = ""
+    for i in 0..name.len() {
+        let c = name[i..i + 1]
+        if c != c.lower() { snake.push("_") }
+        snake.push(c.lower())
+    }
+    snake
+}
+
+/// The name of the schema that a `$ref` is to.
+priv fn ref_name(ref: std.json.Value) -> str {
+    let path = ref.as_str() ?? ""
+    path[(std.text.rfind(path, "/") ?? 0) + 1..path.len()].clone()
+}
+
+/// The schema's own description as a comment, or nothing if that only repeats the name.
+priv fn comment(schema: std.json.Value, indent: str) -> str {
+    for key in ["description", "summary"] {
+        if schema.get_view(key) is .Some(given) && given.as_str() is .Some(all) {
+            let words = std.text.split_whitespace(std.text.split(all, "<br>")[0])
+            if words.len() > 1 { return "$indent/// ${std.text.join(words, " ")}\n" }
+        }
+    }
+    ""
+}
+
+priv fn part(of: std.json.Value, key: str) -> view std.json.Value from { of } fails { Unsupported } {
+    match of.get_view(key) {
+        .Some(found) => found,
+        .None => fail unsupported("There is no $key where one was expected"),
+    }
+}
+
+priv fn item(of: std.json.Value, i: u64) -> view std.json.Value from { of } fails { Unsupported } {
+    match of.at_view(i) {
+        .Some(found) => found,
+        .None => fail unsupported("There is no list where one was expected"),
+    }
+}
+
+priv fn text(of: std.json.Value, key: str) -> str fails { Unsupported } {
+    match part(of, key)?.as_str() {
+        .Some(found) => found,
+        .None => fail unsupported("$key is no text"),
+    }
+}

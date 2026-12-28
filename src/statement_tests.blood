@@ -1,0 +1,210 @@
+namespace ynab_sync
+
+fn convert(transactions: Vec<str>) -> Vec<BankTransaction> fails { SyncError, std.json.Bad } {
+    let read = std.json.decode<Vec<gocardless.TransactionSchema>>("[${std.text.join(transactions, ",")}]")?
+    read_statement(read, .None, day(TODAY))?
+}
+
+test "converts a transaction" {
+    let read = convert([booked("2026-01-02", "-50.25")])?
+    assert read == [BankTransaction { date: day("2026-01-02"), amount: -50250, payee: "Shop", bank_id: .None }]
+}
+
+test "uses only the bank's own ID" {
+    let read = convert([
+        booked("2026-01-02", "-1.00", r#""transactionId":"bank","internalTransactionId":"gocardless""#),
+        booked("2026-01-02", "-1.00", r#""internalTransactionId":"gocardless""#),
+        booked("2026-01-02", "-1.00", r#""transactionId":"""#),
+    ])?
+    assert [txn.bank_id.clone() for txn in read] == [.Some("bank"), .None, .None]
+}
+
+test "amounts are exact" {
+    let pence: i64 = 100_000
+    let all: Vec<gocardless.TransactionSchema> = []
+    for p in 1..pence + 1 {
+        let amount = "-${p / 100}.${p % 100 / 10}${p % 10}"
+        all.push(gocardless.TransactionSchema {
+            transaction_id: .None, booking_date: .Some("2026-01-02"), booking_date_time: .None, value_date: .None, value_date_time: .None,
+            transaction_amount: gocardless.TransactionAmountSchema { amount, currency: "GBP" }, creditor_name: .None, debtor_name: .None,
+            remittance_information_unstructured: .None, remittance_information_unstructured_array: .None,
+        })
+    }
+    let read = read_statement(all, .None, day(TODAY))?
+    assert read.len() == pence.to_u64()
+    for i in 0..read.len() {
+        if read[i].amount != -(i.to_i64() + 1) * 10 { std.test.fail_msg("${all[i].transaction_amount.amount} became ${read[i].amount}") }
+    }
+}
+
+fn payee_of(amount: str, more: str) -> str fails { SyncError, std.json.Bad } {
+    convert([booked("2026-01-02", amount, more)])?[0].payee.clone()
+}
+
+test "the payee is the other party" {
+    let parties = r#""debtorName":"Payer","creditorName":"Payee""#
+    let no_text = r#""remittanceInformationUnstructured":null"#
+    assert payee_of("-1.00", parties)? == "Payee"
+    assert payee_of("1.00", parties)? == "Payer"
+    assert payee_of("-1.00", r#""debtorName":"Account holder""#)? == "Shop"
+    assert payee_of("-1.00", "$no_text,\"remittanceInformationUnstructuredArray\":[\"Card\",\"Cafe\"]")? == "Card Cafe"
+    assert payee_of("-1.00", no_text)? == "Unknown"
+}
+
+test "the date falls back, and undated transactions are skipped" {
+    let undated = r#""bookingDate":null"#
+    let read = convert([
+        booked("", "-1.00", "$undated,${pair("bookingDateTime", "2026-01-03T23:30:00Z")}"),
+        booked("", "-2.00", "$undated,${pair("valueDate", "2026-01-04")}"),
+        booked("", "-4.00", "$undated,${pair("valueDateTime", "2026-01-05T00:00:00Z")}"),
+        booked("", "-3.00", undated),
+    ])?
+    assert [(txn.date.day.to_u64(), txn.amount) for txn in read] == [(3, -1000), (4, -2000), (5, -4000)]
+}
+
+test "future transactions are left for a later sync" {
+    assert convert([booked("2026-06-16", "-1.00")])? == []
+    assert convert([booked("2026-06-15", "-1.00")])?.len() == 1
+}
+
+fn complaint(transaction: str) -> str {
+    try {
+        "read as ${convert([transaction.clone()])?}"
+    } catch {
+        SyncError { message, .. } => message.clone(),
+        std.json.Bad { .. } => "not JSON",
+    }
+}
+
+test "unreadable amounts are reported" {
+    // The schema allows any text
+    for amount in [
+        "", " ", "abc", "1,50", "NaN", "sNaN", "-Infinity", "0x10", "1e400", "1e999999999",
+        "9223372036854775808", "9223372036854775.808", "-9223372036854775.808",
+    ] {
+        assert complaint(booked("2026-01-02", amount)) == "has a transaction with an amount that could not be read"
+    }
+}
+
+test "the largest amounts are read" {
+    assert convert([booked("2026-01-02", "-9223372036854775.807")])?[0].amount == -9223372036854775807
+    assert convert([booked("2026-01-02", "9223372036854775.8079")])?[0].amount == 9223372036854775807
+}
+
+test "anything smaller than YNAB can hold is dropped" {
+    let read = convert([booked("2026-01-02", "1.0019"), booked("2026-01-02", "-1.0019"), booked("2026-01-02", "1e3")])?
+    assert [txn.amount for txn in read] == [1001, -1001, 1_000_000]
+}
+
+test "unreadable dates are reported" {
+    for day in ["soon", "02/01/2026", "2026-02-30", "2026-1-2", "0000-01-01", "2026-01-é", "+026-01-01"] {
+        assert complaint(booked(day, "-1.00")) == "has a transaction with a date that could not be read"
+    }
+}
+
+test "transactions in another currency are refused" {
+    let read = std.json.decode<Vec<gocardless.TransactionSchema>>("[${booked("2026-01-02", "-1.00")}]")?
+    assert read_statement(read, .Some("GBP"), day(TODAY))?.len() == 1
+    match try read_statement(read, .Some("EUR"), day(TODAY)) {
+        .Err(e) => assert e.message == "has GBP transactions, but the YNAB plan is in EUR",
+        .Ok(_) => assert false,
+    }
+}
+
+/// Text made of what dates and amounts have, so that some of it can be read.
+fn draw_scraps(mut t: std.Tape, max: u64) -> str {
+    let scraps = ["0", "1", "2026", "9", "-", ".", "e", "E", "+", " ", "2026-01-02", "T10:00:00Z", ",", "é", "NaN"]
+    let text = ""
+    for _ in 0..t.pick(max + 1) { text.push(scraps[t.pick(scraps.len())]) }
+    text
+}
+
+test "any text is either read or reported" {
+    verify.property(seed: 1, trials: 2000) { mut t =>
+        let amount = draw_scraps(mut t, 5)
+        try {
+            let read = convert([booked(draw_scraps(mut t, 3), amount)])?
+            read.len() == 0 || is_exact(amount, read[0].amount)
+        } catch {
+            SyncError { .. } => true,
+            std.json.Bad { .. } => false,
+        }
+    }
+}
+
+/// Whether the milliunits are off by less than one.
+fn is_exact(amount: str, milliunits: i64) -> bool {
+    let difference: Option<decimal.Decimal> = try {
+        decimal.Decimal.parse(amount)?.checked_mul(decimal.Decimal.ONE_THOUSAND)?.checked_sub(decimal.Decimal.from_i64(milliunits))?
+    }
+    difference is .Some(d) && d.abs() < decimal.Decimal.ONE
+}
+
+fn draw_date(mut t: std.Tape, end: str) -> Option<str> {
+    if t.bool() { return .None }
+    .Some("${days_before(day(TODAY), t.pick(20_000).to_i64())}$end")
+}
+
+fn draw_name(mut t: std.Tape) -> str {
+    let name = ""
+    // Around what YNAB takes
+    if t.pick(4) == 0 { for _ in 0..97 + t.pick(8) { name.push("é😀") } }
+    name.push(t.utf8(12))
+    name
+}
+
+fn draw_maybe_name(mut t: std.Tape) -> Option<str> {
+    if t.bool() { .Some(draw_name(mut t)) } else { .None }
+}
+
+/// What a bank may send, and whether it has a date.
+fn draw_booked(mut t: std.Tape) -> (gocardless.TransactionSchema, bool) {
+    let amount = t.int_span(-1_000_000_000_000, 1_000_000_000_000)
+    let txn = gocardless.TransactionSchema {
+        transaction_id: draw_maybe_name(mut t),
+        booking_date: draw_date(mut t, ""),
+        booking_date_time: draw_date(mut t, "T10:11:12Z"),
+        value_date: draw_date(mut t, ""),
+        value_date_time: draw_date(mut t, "T10:11:12Z"),
+        transaction_amount: gocardless.TransactionAmountSchema { amount: "${amount}e-3", currency: "GBP" },
+        creditor_name: draw_maybe_name(mut t),
+        debtor_name: draw_maybe_name(mut t),
+        remittance_information_unstructured: draw_maybe_name(mut t),
+        remittance_information_unstructured_array: if t.bool() { .Some(t.vec<str>(3) { mut t => draw_name(mut t) }) } else { .None },
+    }
+    let dated = txn.booking_date is .Some(_) || txn.booking_date_time is .Some(_) || txn.value_date is .Some(_) || txn.value_date_time is .Some(_)
+    (txn, dated)
+}
+
+test "whatever the bank sends becomes what YNAB accepts" {
+    let schemas = provide { std.sys.Host } { load_schemas()? }
+    verify.property(seed: 2, trials: 500) { mut t =>
+        let (sent, dated) = draw_booked(mut t)
+        let read = match try read_statement([sent.clone()], .Some("GBP"), day(TODAY)) {
+            .Ok(r) => r.clone(),
+            .Err(_) => return false,
+        }
+        if read.len() != (if dated { 1 } else { 0 }) { return false }
+        for txn in read {
+            let amount = sent.transaction_amount.amount
+            if "${txn.amount}e-3" != amount || txn.payee == "" || txn.bank_id == .Some("") { return false }
+            let known = number([txn.clone()], [], "bank")
+            let body = std.json.encode(ynab.PostTransactionsWrapper { transactions: [to_new_transaction(known[0], "aaaaaaaa-0000-4000-8000-000000000000")] })
+            let problem = schemas.problem(.Ynab, "PostTransactionsWrapper", body)
+            if problem != "" { return false }
+        }
+        true
+    }
+}
+
+test "transactions are converted one by one" {
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let sent = t.vec<gocardless.TransactionSchema>(5) { mut t => draw_booked(mut t).0 }
+        let together = (try read_statement(sent, .None, day(TODAY))).ok() ?? []
+        let apart: Vec<BankTransaction> = []
+        for one in sent {
+            for txn in (try read_statement([one.clone()], .None, day(TODAY))).ok() ?? [] { apart.push(txn.clone()) }
+        }
+        together == apart
+    }
+}

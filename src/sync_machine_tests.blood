@@ -1,0 +1,410 @@
+/// Syncs a bank account whose transactions change at random, and compares YNAB with what it should
+/// then hold.
+namespace ynab_sync
+
+/// A transaction as the bank has it now, and whether the user deleted it from YNAB.
+struct Purchase {
+    id: str // Also its payee, to find it in YNAB
+    date: std.time.Date
+    amount: i64
+    deleted: bool = false
+    /// The bank account ID that a sync last found it under.
+    account: str = ""
+}
+
+struct Machine {
+    today: std.time.Date
+    config: Config
+    known: Vec<Purchase> = []
+    /// By the bank, in its order: indexes into `known`.
+    listed: Vec<u64> = []
+}
+
+bundle Syncing = { Api, Progress, Fake, sql.Db, std.sys.Clock, std.sys.Clock.TestControl }
+
+fn new_machine() -> Machine needs { Syncing } {
+    Fake.put(World {})
+    set_today(day(TODAY))
+    Machine { today: day(TODAY), config: ready("${days_before(day(TODAY), 30)}") }
+}
+
+fn Machine.day(m: Machine, days_ago: u64) -> std.time.Date { days_before(m.today, days_ago.to_i64()) }
+
+/// The place of its row in YNAB, if it has one. A failed sync can leave the one it replaces, too.
+fn row_of(w: World, purchase: Purchase) -> Option<u64> {
+    let found = Option<u64>.None
+    for i in 0..w.rows.len() { if w.rows[i].payee == purchase.id && !w.rows[i].deleted { found = .Some(i) } }
+    found
+}
+
+fn is_locked(row: Row) -> bool { row.cleared == "reconciled" || row.transfer_to != "" }
+
+/// The date, amount and memo of each purchase in YNAB, or nothing for those that are not there.
+fn Machine.contents(m: Machine) -> Vec<str> needs { Fake } {
+    let w = Fake.world()
+    [match row_of(w, purchase) {
+        .Some(i) => "${w.rows[i].date} ${w.rows[i].amount} ${w.rows[i].memo}",
+        .None => "",
+    } for purchase in m.known]
+}
+
+/// What the bank lists of the days that the next sync asks for.
+fn Machine.asked_for(m: Machine) -> u64 needs { sql.Db } fails { SyncError } {
+    let since = match last_sync(YNAB_A, m.config.start_date)? {
+        .Some(last) => std.num.max(days_before(last, 14), m.config.start_date),
+        .None => m.config.start_date,
+    }
+    [i for i in m.listed if m.known[i].date >= since].len()
+}
+
+/// Works out what YNAB should hold after a sync. To be called right before one.
+fn Machine.expected(mut m: Machine) -> Vec<str> needs { Fake, sql.Db } fails { SyncError } {
+    let expected = m.contents()
+    if m.asked_for()? == 0 { return expected }
+    let w = Fake.world()
+    for i in 0..m.known.len() {
+        let at = row_of(w, m.known[i])
+        let memo = ""
+        if at is .Some(r) {
+            let row = w.rows[r].clone()
+            if is_locked(row) { continue }
+            // YNAB cannot change splits, so a sync replaces them
+            let outdated = row.date != "${m.known[i].date}" || row.amount != m.known[i].amount
+            if !(row.parts.len() > 0 && outdated) { memo = row.memo.clone() }
+        }
+        if !m.listed.contains(i) {
+            // One kept in YNAB when the bank was connected again is no longer known to be missing
+            if m.known[i].account != m.bank_account() { continue }
+            expected[i] = ""
+            m.known[i].deleted = false // Should it come back, it is a new one
+        } else if m.known[i].deleted {
+            expected[i] = "" // Even if a failed sync had left the one that it was to replace
+        } else {
+            expected[i] = "${m.known[i].date} ${m.known[i].amount} $memo"
+        }
+    }
+    expected
+}
+
+fn Machine.bank_account(m: Machine) -> str { m.config.mappings[0].bank_account_id.clone() }
+
+fn Machine.run(mut m: Machine) -> SyncResult needs { Syncing } fails { SyncError } {
+    let account = m.bank_account()
+    let listed: Vec<str> = []
+    for i in m.listed {
+        let p = m.known[i].clone()
+        m.known[i].account = account.clone()
+        listed.push(booked("${p.date}", money(p.amount), "${pair("transactionId", p.id)},${pair("creditorName", p.id)},${pair("debtorName", p.id)}"))
+    }
+    bank_lists(account, listed)
+    sync_all(m.config)?
+}
+
+fn Machine.book(mut m: Machine, days_ago: u64, amount: i64, position: u64) {
+    m.known.push(Purchase { id: "purchase-${m.known.len()}", date: m.day(days_ago), amount })
+    let at = std.num.min(position, m.listed.len())
+    m.listed.push(m.known.len() - 1)
+    for i in 0..m.listed.len() - 1 - at { m.listed.swap(m.listed.len() - 1 - i, m.listed.len() - 2 - i) }
+}
+
+fn Machine.change(mut m: Machine, i: u64, days_ago: u64, amount: i64) {
+    m.known[i].date = m.day(days_ago)
+    m.known[i].amount = amount
+}
+
+fn Machine.withdraw_or_restore(mut m: Machine, i: u64) {
+    if m.listed.contains(i) { m.listed = [l for l in m.listed if l != i] } else { m.listed.push(i) }
+}
+
+fn Machine.split(m: Machine, i: u64) needs { Fake } {
+    if row_of(Fake.world(), m.known[i]) is .Some(r) { change_row(r) { mut row => row.parts = [Part {}, Part {}] } }
+}
+
+/// Syncs, and says what is wrong after it.
+fn Machine.sync(mut m: Machine) -> str needs { Syncing } fails { SyncError } {
+    let expected = m.expected()?
+    let any_listed = m.asked_for()? > 0
+    let result = m.run()?
+    if result.failures.len() > 0 { return "failed: ${result.failures}" }
+    let contents = m.contents()
+    if contents != expected { return "expected $expected, but YNAB has $contents" }
+    if any_listed && amounts().len() != [e.clone() for e in expected if e != ""].len() { return "something is in YNAB more than once" }
+    ""
+}
+
+/// Syncs, with YNAB starting to fail after some changes.
+fn Machine.sync_with_failure(mut m: Machine, writes: u64) needs { Syncing } fails { SyncError } {
+    Fake.put(World { writes_left: .Some(writes), ..Fake.world() })
+    let _ = m.run()?
+    everything_works()
+}
+
+fn Machine.map_to(mut m: Machine, bank: str) { m.config.mappings = [mapping(bank, YNAB_A)] }
+
+/// Those that the bank may still do something to. Syncs do not look back far enough for all of them.
+fn Machine.is_recent(m: Machine, i: u64) -> bool { m.known[i].date >= m.day(9) }
+
+fn draw_one(mut t: std.Tape, from: Vec<u64>) -> Option<u64> {
+    if from.len() == 0 { .None } else { .Some(from[t.pick(from.len())]) }
+}
+
+/// Few enough that transactions often look the same.
+fn draw_amount(mut t: std.Tape) -> i64 {
+    match t.pick(3) {
+        0 => -5000,
+        1 => -6000,
+        _ => 7500,
+    }
+}
+
+/// Lets something happen, and says what is wrong after it.
+fn Machine.step(mut m: Machine, mut t: std.Tape) -> str needs { Syncing } fails { SyncError } {
+    let listed = [i for i in m.listed if m.is_recent(i)]
+    let known = [i for i in 0..m.known.len() if m.is_recent(i)]
+    let w = Fake.world()
+    let in_ynab = [i for i in 0..m.known.len() if row_of(w, m.known[i]) is .Some(_)]
+    let what = t.pick(13)
+    match what {
+        // What the bank does
+        0 | 1 => {
+            let (days, amount, position) = (t.pick(10), draw_amount(mut t), t.pick(6))
+            t.show("book", (days, amount, position))
+            m.book(days, amount, position)
+        }
+        2 => if draw_one(mut t, listed) is .Some(i) {
+            let (days, amount) = (t.pick(10), draw_amount(mut t))
+            t.show("change", (i, days, amount))
+            m.change(i, days, amount)
+        }
+        3 => if draw_one(mut t, known) is .Some(i) {
+            t.show("withdraw or restore", i)
+            m.withdraw_or_restore(i)
+        }
+        // What the user does in YNAB
+        4 | 5 | 6 | 7 | 8 => if draw_one(mut t, in_ynab) is .Some(i) {
+            let action = ["annotate", "split", "reconcile", "make a transfer", "delete"][what - 4]
+            t.show(action, i)
+            if row_of(w, m.known[i]) is .Some(r) {
+                change_row(r) { mut row =>
+                    match action {
+                        "annotate" => row.memo = "Lunch",
+                        "split" => row.parts = [Part {}, Part {}],
+                        "reconcile" => row.cleared = "reconciled",
+                        "make a transfer" => row.transfer_to = YNAB_B,
+                        _ => row.deleted = true,
+                    }
+                }
+            }
+            if action == "delete" { m.known[i].deleted = true }
+        }
+        // Syncing
+        9 => {
+            // Whether a deleted one counts as new, should it come back, depends on how far the sync gets
+            let unclear = [i for i in 0..m.known.len() if m.known[i].deleted && !m.listed.contains(i)]
+            if unclear.len() > 0 { return "" }
+            let writes = t.pick(5)
+            t.show("sync with failure after", writes)
+            m.sync_with_failure(writes)?
+        }
+        10 => {
+            // YNAB does what it was asked, but the sync cannot know
+            let expected = m.expected()?
+            let answers = t.pick(5)
+            t.show("lose an answer after", answers)
+            Fake.put(World { answers_left: .Some(answers), ..Fake.world() })
+            let _ = m.run()?
+            everything_works()
+            let result = m.run()?
+            if result.failures.len() > 0 { return "failed after a lost answer: ${result.failures}" }
+            if m.contents() != expected { return "expected $expected after a lost answer, but YNAB has ${m.contents()}" }
+        }
+        11 => if listed.len() > 0 {
+            // Later syncs do not ask for the oldest transactions
+            let problem = m.sync()?
+            if problem != "" { return problem }
+            let days = 1 + t.pick(5)
+            t.show("pass days", days)
+            m.today = std.time.add_days(m.today, days.to_i64())
+            set_today(m.today)
+        }
+        _ => if listed.len() > 0 {
+            // The same bank account gets a new ID
+            t.show("reconnect", "")
+            let problem = m.sync()?
+            if problem != "" { return problem }
+            m.map_to(if m.bank_account() == BANK_A { BANK_NEW } else { BANK_A })
+            return m.sync()?
+        }
+    }
+    if t.bool() { return "" }
+    t.show("sync", "")
+    m.sync()?
+}
+
+/// Plays one random story, and says what went wrong in it.
+fn play(mut t: std.Tape) -> str needs { Syncing } {
+    try {
+        forget()?
+        let m = new_machine()
+        for _ in 0..40 {
+            let problem = m.step(mut t)?
+            if problem != "" { return problem }
+        }
+        ""
+    } catch {
+        SyncError { message, .. } => message.clone(),
+        e => "$e",
+    }
+}
+
+fn check_stories(seed: u64) needs { Syncing, sql.sqlite.Sqlite, std.test.Asserts } fails { SyncError } {
+    prepare_store()?
+    verify.property(seed: seed, trials: 100) { mut t =>
+        let problem = play(mut t)
+        t.show("problem", problem)
+        problem == ""
+    }
+}
+
+// Apart, so that they run at the same time
+test "YNAB ends up as it should, whatever happens (1)" { provide { std.sys.Host } { provide { Outside } { check_stories(1)? } } }
+test "YNAB ends up as it should, whatever happens (2)" { provide { std.sys.Host } { provide { Outside } { check_stories(2)? } } }
+test "YNAB ends up as it should, whatever happens (3)" { provide { std.sys.Host } { provide { Outside } { check_stories(3)? } } }
+test "YNAB ends up as it should, whatever happens (4)" { provide { std.sys.Host } { provide { Outside } { check_stories(4)? } } }
+
+test "a failed sync is made up for" {
+    // The stories find these too, but not in every run
+    provide { std.sys.Host } { provide { Outside } {
+        prepare_store()?
+        let m = new_machine()
+        for position in 0..4 { m.book(3, -5000, position) }
+        assert m.sync()? == ""
+
+        m.withdraw_or_restore(0)
+        m.withdraw_or_restore(1)
+        m.sync_with_failure(1)? // Deletes the first
+        m.withdraw_or_restore(0)
+        assert m.sync()? == ""
+
+        for i in [2u64, 3] {
+            m.split(i)
+            m.change(i, 3, -6000)
+        }
+        m.sync_with_failure(2)? // Creates both replacements, and deletes the first
+        m.change(2, 3, 7500)
+        assert m.sync()? == ""
+    } }
+}
+
+test "a failed replacement is finished on the first day asked for" {
+    // What the bank no longer lists on that day is not deleted, but this has to be
+    provide { std.sys.Host } { provide { Outside } {
+        prepare_store()?
+        let m = new_machine()
+        m.config.start_date = m.day(3)
+        m.book(3, -5000, 0)
+        assert m.sync()? == ""
+
+        m.split(0)
+        m.change(0, 3, -6000)
+        m.sync_with_failure(1)? // Creates the replacement
+        assert m.sync()? == ""
+    } }
+}
+
+const BY_THE_USER: [str; 8] = ["nothing", "annotated", "split", "no longer split", "deleted", "reconciled", "transfer", "split with a transfer"]
+
+fn done_by_user(row: Row, action: str) -> Row {
+    let to_account = Part { transfer_to: YNAB_B }
+    match action {
+        "annotated" => Row { memo: "Lunch", approved: true, ..row.clone() },
+        "split" => Row { memo: "Lunch", parts: [Part {}], ..row.clone() },
+        "no longer split" => Row { memo: "Lunch", parts: [Part { deleted: true, transfer_to: YNAB_B }], ..row.clone() },
+        "deleted" => Row { deleted: true, ..row.clone() },
+        "reconciled" => Row { cleared: "reconciled", ..row.clone() },
+        "transfer" => Row { transfer_to: YNAB_B, ..row.clone() },
+        "split with a transfer" => Row { parts: [Part {}, to_account], ..row.clone() },
+        _ => row.clone(),
+    }
+}
+
+fn is_left_alone(action: str) -> bool {
+    action == "deleted" || action == "reconciled" || action == "transfer" || action == "split with a transfer"
+}
+
+/// What matters of a row.
+fn summary(date: str, amount: i64, memo: str, approved: bool, cleared: str) -> str { "$date $amount '$memo' $approved $cleared" }
+
+/// The row of each purchase, or nothing for those that have none, or `twice`.
+fn Machine.summaries(m: Machine) -> Vec<str> needs { Fake } {
+    let w = Fake.world()
+    let found: Vec<str> = []
+    for purchase in m.known {
+        let text = ""
+        for r in w.rows {
+            if r.payee == purchase.id && !r.deleted { text = if text == "" { summary(r.date, r.amount, r.memo, r.approved, r.cleared) } else { "twice" } }
+        }
+        found.push(text)
+    }
+    found
+}
+
+test "every change by the bank meets every change by the user" {
+    // All the combinations in one sync, each as a purchase of its own
+    provide { std.sys.Host } { provide { Outside } {
+        prepare_store()?
+        let m = new_machine()
+        let (date, new_date, users_date) = (m.day(3), m.day(2), m.day(40))
+        // Withdrawn, or what it is now
+        let by_the_bank: Vec<Option<(std.time.Date, i64)>> = [.None, .Some((date, -5000)), .Some((date, -6000)), .Some((new_date, -5000)), .Some((new_date, -6000))]
+        let count = by_the_bank.len() * BY_THE_USER.len() * 4
+        assert count == 160
+        for _ in 0..count { m.book(3, -5000, 0) }
+        assert m.sync()? == ""
+
+        let expected: Vec<str> = []
+        for i in 0..count {
+            let now = by_the_bank[i % 5]
+            let action = BY_THE_USER[i / 5 % 8]
+            let row_date = "${if i / 40 % 2 == 0 { date } else { users_date }}"
+            let row_amount: i64 = if i / 80 == 0 { -5000 } else { -7000 }
+
+            let r = row_of(Fake.world(), m.known[i]) ?? 0
+            change_row(r) { mut row => row = done_by_user(Row { date: row_date.clone(), amount: row_amount, ..row.clone() }, action) }
+            let row = Fake.world().rows[r].clone()
+            let kept = summary(row_date, row_amount, row.memo, row.approved, row.cleared)
+
+            match now {
+                .None => {
+                    m.withdraw_or_restore(i)
+                    expected.push(if is_left_alone(action) && action != "deleted" { kept } else { "" })
+                }
+                .Some((listed_date, listed_amount)) => {
+                    m.known[i].date = listed_date
+                    m.known[i].amount = listed_amount
+                    let same = listed_date == date && listed_amount == -5000
+                    expected.push(if action == "deleted" {
+                        ""
+                    } else if is_left_alone(action) || same {
+                        kept
+                    } else if action == "split" {
+                        summary("$listed_date", listed_amount, "", false, "cleared") // Replaced
+                    } else {
+                        // Only what the bank changed
+                        let shown_date = if listed_date == date { row_date.clone() } else { "$listed_date" }
+                        let shown_amount = if listed_amount == -5000 { row_amount } else { listed_amount }
+                        summary(shown_date, shown_amount, row.memo, row.approved, row.cleared)
+                    })
+                }
+            }
+        }
+
+        for _ in 0..2 { // The second has nothing left to do
+            assert m.run()?.failures == []
+            let summaries = m.summaries()
+            for i in 0..count {
+                if summaries[i] != expected[i] { std.test.fail_msg("${BY_THE_USER[i / 5 % 8]}, case $i: expected ${expected[i]}, but YNAB has ${summaries[i]}") }
+            }
+        }
+    } }
+}

@@ -1,0 +1,79 @@
+/// Reads what the bank says about its transactions.
+namespace ynab_sync
+
+/// YNAB's limit for a payee.
+const MAX_PAYEE_CHARS: u64 = 200
+
+/// A booked transaction, in the terms that YNAB uses.
+@derive(Eq, Show)
+pub struct BankTransaction {
+    pub date: std.time.Date
+    /// Milliunits; negative for money going out.
+    pub amount: i64
+    pub payee: str
+    /// Some banks omit or repeat it. GoCardless's own internalTransactionId is no substitute,
+    /// because it can change for all of a bank's accounts at once.
+    pub bank_id: Option<str>
+}
+
+/// Converts an account's booked transactions, leaving out those that YNAB cannot take yet.
+///
+/// Fails if one is not in the plan's currency, because a YNAB plan has only one and would take
+/// the number at face value. Also if its date or amount makes no sense: left out, it would seem
+/// to be withdrawn.
+pub fn read_statement(booked: Vec<gocardless.TransactionSchema>, currency: Option<str>, today: std.time.Date) -> Vec<BankTransaction> fails { SyncError } {
+    let read: Vec<BankTransaction> = []
+    for txn in booked {
+        let .Some(date) = booked_on(txn)? else { continue } // YNAB has no place for it
+        if date > today { continue } // YNAB rejects the whole batch. A later sync will pick it up.
+        if currency is .Some(plan) && txn.transaction_amount.currency != plan {
+            fail SyncError.new("has ${txn.transaction_amount.currency} transactions, but the YNAB plan is in $plan")
+        }
+        let .Some(amount) = milliunits(txn.transaction_amount.amount) else {
+            fail SyncError.new("has a transaction with an amount that could not be read")
+        }
+        read.push(BankTransaction { date, amount, payee: payee(txn, amount < 0), bank_id: first_text([txn.transaction_id.clone()]) })
+    }
+    read
+}
+
+priv fn booked_on(txn: gocardless.TransactionSchema) -> Option<std.time.Date> fails { SyncError } {
+    // Banks may leave out any of these
+    let given = first_text([txn.booking_date.clone(), txn.booking_date_time.clone(), txn.value_date.clone(), txn.value_date_time.clone()])
+    let .Some(text) = given else { return .None }
+    let .Some(date) = date_prefix(text) else {
+        fail SyncError.new("has a transaction with a date that could not be read")
+    }
+    .Some(date)
+}
+
+/// Converts a decimal amount to thousandths exactly, dropping anything smaller. `None` if it is
+/// not a number, or too large for YNAB.
+priv fn milliunits(amount: str) -> Option<i64> {
+    let scaled: Option<decimal.Decimal> = try {
+        decimal.Decimal.parse(amount)?.checked_mul(decimal.Decimal.ONE_THOUSAND)?
+    }
+    let .Some(d) = scaled else { return .None }
+    let whole: Option<i64> = try d.to_i64_trunc()
+    // YNAB's range is the same both ways, unlike that of an i64
+    if whole is .Some(n) && n != std.i64.MIN { .Some(n) } else { .None }
+}
+
+/// The other party. The remaining name, if there is one, is the account holder.
+priv fn payee(txn: gocardless.TransactionSchema, outgoing: bool) -> str {
+    let party = if outgoing { txn.creditor_name.clone() } else { txn.debtor_name.clone() }
+    let lines = std.text.join(txn.remittance_information_unstructured_array.clone() ?? [], " ")
+    let text = first_text([move party, txn.remittance_information_unstructured.clone(), .Some(move lines)]) ?? "Unknown"
+    first_chars(text, MAX_PAYEE_CHARS)
+}
+
+pub fn first_chars(text: str, limit: u64) -> str {
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && kept < limit {
+        at += 1
+        while !text.is_char_boundary(at) { at += 1 }
+        kept += 1
+    }
+    text[0..at].clone()
+}

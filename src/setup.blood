@@ -1,0 +1,166 @@
+/// What the user does before the first sync: settings, connecting a bank, and choosing where its
+/// accounts go. Each action loads the configuration file and saves it again, so that the file is
+/// always what counts.
+namespace ynab_sync
+
+/// What the user can set by hand.
+@derive(Eq)
+pub struct Settings {
+    pub ynab_key: str = ""
+    pub plan_id: str = ""
+    pub secret_id: str = ""
+    pub secret_key: str = ""
+    /// As typed.
+    pub start_date: str = ""
+}
+
+pub fn Config.settings(c: Config) -> Settings {
+    Settings {
+        ynab_key: c.ynab_key.clone(),
+        plan_id: c.plan_id.clone(),
+        secret_id: c.secret_id.clone(),
+        secret_key: c.secret_key.clone(),
+        start_date: "${c.start_date}",
+    }
+}
+
+pub fn save_settings(dir: str, settings: Settings) -> Config needs { std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    let config = load_config(dir)?
+    let .Some(start_date) = whole_date(settings.start_date.trim()) else { fail SyncError.new("The start date has to be like 2023-01-01.") }
+    config.start_date = start_date
+    // Often pasted with a space or a line break
+    config.ynab_key = settings.ynab_key.trim().clone()
+    config.plan_id = settings.plan_id.trim().clone()
+    config.secret_id = settings.secret_id.trim().clone()
+    config.secret_key = settings.secret_key.trim().clone()
+    save_config(dir, config)?
+    config
+}
+
+/// The banks of a country, sorted by name.
+pub fn find_banks(dir: str, country: str) -> Vec<Institution> needs { Api, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    let bank = Bank.sign_in(load_config(dir)?.bank_credentials()?)?
+    let found = bank.institutions(country.trim())?
+    if found.len() == 0 { fail SyncError.new("GoCardless has no banks for the country code '${country.trim()}'.") }
+    found.sort_by({ a, b => a.name.cmp(b.name) })
+    found
+}
+
+/// Asks GoCardless about the bank connection. Returns `None` if there is none any more.
+pub fn check_connection(dir: str) -> Option<Connection> needs { Api, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    let config = load_config(dir)?
+    let credentials = config.bank_credentials()?
+    if config.connection_id == "" { return .None }
+    current_connection(Bank.sign_in(credentials)?, config.connection_id)?
+}
+
+priv fn current_connection(bank: Bank, id: str) -> Option<Connection> needs { Api } fails { SyncError } {
+    match try bank.connection(id) {
+        .Ok(connection) => .Some(connection.clone()),
+        // Any other failure says nothing about the connection
+        .Err(e) => if e.fault is .Some(fault) && fault.status == 404 { .None } else { fail e.clone() },
+    }
+}
+
+@derive(Eq)
+pub enum Connecting {
+    /// With the configuration that now has the connection.
+    Started { connection: Connection, config: Config }
+    /// The present connection works, and the user has not agreed to replace it.
+    WouldReplace { institution_id: str }
+}
+
+/// Starts connecting to a bank. The user completes it by visiting the connection's link.
+pub fn connect_bank(dir: str, institution_id: str, replace: bool) -> Connecting needs { Api, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    let config = load_config(dir)?
+    let bank = Bank.sign_in(config.bank_credentials()?)?
+    if !replace && config.connection_id != "" {
+        if current_connection(bank, config.connection_id)? is .Some(old) && old.status is .Linked { return .WouldReplace { institution_id: institution_id.clone() } }
+    }
+    let connection = bank.connect(institution_id)?
+    // Only now is there something to replace the old connection with. The mappings stay until it
+    // is known which accounts the new one covers, but sync refuses to use them for it.
+    config.institution_id = institution_id.clone()
+    config.connection_id = connection.id.clone()
+    save_config(dir, config)?
+    .Started { connection, config }
+}
+
+/// What the user needs to choose where their bank accounts go.
+@derive(Eq, Show)
+pub struct AccountChoices {
+    /// The connection the bank accounts belong to.
+    pub connection_id: str
+    pub bank_accounts: Vec<BankAccount>
+    pub ynab_accounts: Vec<Named>
+    /// The current choice for each bank account, in the same order.
+    pub targets: Vec<str>
+}
+
+pub fn load_choices(dir: str) -> AccountChoices needs { Api, Progress, std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    let config = load_config(dir)?
+    let budget = config.budget()?
+    let id = config.connection()?
+    let bank = Bank.sign_in(config.bank_credentials()?)?
+    let .Some(connection) = current_connection(bank, id)? else {
+        fail SyncError.new("Your bank connection no longer exists. Connect to your bank again.")
+    }
+    if connection.status.problem() is .Some(problem) {
+        if connection.status is .Incomplete {
+            fail SyncError.new("Your bank connection $problem. Open its link in Bank, or connect to your bank again.")
+        }
+        fail SyncError.new("Your bank connection $problem. Connect to your bank again.")
+    }
+    if connection.accounts.len() == 0 { fail SyncError.new("Your bank connection has no accounts. Connect to your bank again.") }
+
+    let ynab_accounts = budget.accounts()?
+    let bank_accounts: Vec<BankAccount> = []
+    let targets: Vec<str> = []
+    for i in 0..connection.accounts.len() {
+        let account = connection.accounts[i].clone()
+        Progress.step("Reading bank account ${i + 1} of ${connection.accounts.len()}")
+        bank_accounts.push(bank.describe(account)?)
+        let target = config.target(account)
+        // Saving must not change a mapping that the user was not shown
+        if target != UNMAPPED && !has_id(ynab_accounts, target) {
+            ynab_accounts.push(Named { id: target.clone(), name: "Closed or deleted account" })
+        }
+        targets.push(target)
+    }
+    AccountChoices { connection_id: id, bank_accounts, ynab_accounts, targets }
+}
+
+priv fn Config.target(c: Config, bank_account_id: str) -> str {
+    for m in c.mappings {
+        if m.bank_account_id == bank_account_id { return m.ynab_account_id.clone() }
+    }
+    UNMAPPED
+}
+
+priv fn has_id(named: Vec<Named>, id: str) -> bool {
+    for n in named {
+        if n.id == id { return true }
+    }
+    false
+}
+
+/// Saves where the accounts of a connection go. Accounts of earlier connections are forgotten.
+pub fn save_choices(dir: str, choices: AccountChoices) -> Config needs { std.sys.Clock, std.sys.Fs } fails { SyncError } {
+    let config = load_config(dir)?
+    if config.connection_id != choices.connection_id {
+        fail SyncError.new("You have connected to your bank again since these accounts were loaded. Load them again.")
+    }
+    let mappings: Vec<Mapping> = []
+    for i in 0..choices.bank_accounts.len() {
+        let account = choices.bank_accounts[i].clone()
+        mappings.push(Mapping { bank_account_id: account.id, ynab_account_id: choices.targets[i].clone(), name: account.name })
+    }
+    if shared_target(mappings) is .Some(id) {
+        let name = [n.name.clone() for n in choices.ynab_accounts if n.id == id][0].clone()
+        fail SyncError.new("More than one bank account goes to $name. Each needs a YNAB account of its own.")
+    }
+    config.mappings = mappings
+    config.mapped_connection_id = choices.connection_id.clone()
+    save_config(dir, config)?
+    config
+}

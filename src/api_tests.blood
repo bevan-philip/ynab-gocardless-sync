@@ -1,0 +1,167 @@
+namespace ynab_sync
+
+const BUDGET: Budget = Budget { key: "ynab-key", plan_id: PLAN }
+
+fn new(date: str, amount: i64, import_id: str) -> ynab.NewTransaction {
+    ynab.NewTransaction { account_id: YNAB_A, date: date.clone(), amount, payee_name: "Shop", cleared: "cleared", import_id: import_id.clone() }
+}
+
+test "adds transactions, and counts those that YNAB had already" {
+    provide { std.sys.Host, Outside.Fake } {
+        assert BUDGET.add([new("2026-01-02", -1000, "one"), new("2026-01-03", -2000, "two")])? == 2
+        assert BUDGET.add([new("2026-01-02", -1000, "one"), new("2026-01-04", -3000, "three")])? == 1
+        assert amounts() == [-1000, -2000, -3000]
+    }
+}
+
+test "lists imported transactions from a date" {
+    provide { std.sys.Host, Outside.Fake } {
+        let _ = BUDGET.add([new("2026-01-02", -1000, "one"), new("2026-01-03", -2000, "")])?
+        assert BUDGET.imported(YNAB_A, day("2026-01-01"))?.len() == 1
+        assert BUDGET.imported(YNAB_A, day("2026-01-01"))?.contains("one")
+        assert BUDGET.imported(YNAB_A, day("2026-01-03"))?.len() == 0
+        assert BUDGET.imported(YNAB_B, day("2026-01-01"))?.len() == 0
+    }
+}
+
+test "recognises splits, and what should not be changed" {
+    provide { std.sys.Host, Outside.Fake } {
+        let _ = BUDGET.add([new("2026-01-02", -1000, "one")])?
+        let plain = Fake.world().rows[0].clone()
+        let part = Part {}
+        let to_account = Part { transfer_to: YNAB_B }
+        let gone = Part { deleted: true, transfer_to: YNAB_B }
+        for (row, split, locked) in [
+            (plain.clone(), false, false),
+            (Row { cleared: "reconciled", ..plain.clone() }, false, true),
+            (Row { transfer_to: YNAB_B, ..plain.clone() }, false, true),
+            (Row { parts: [part.clone(), part.clone()], ..plain.clone() }, true, false),
+            (Row { parts: [part.clone(), to_account], ..plain.clone() }, true, true),
+            (Row { parts: [gone], ..plain.clone() }, false, false),
+        ] {
+            change_row(0) { mut r => r = row.clone() }
+            let found = BUDGET.imported(YNAB_A, day("2026-01-01"))?.get_cloned("one")
+            assert found == .Some(Existing { id: "t0", approved: false, split, locked })
+        }
+    }
+}
+
+test "updates nothing but what is given" {
+    provide { std.sys.Host, Outside.Fake } {
+        let _ = BUDGET.add([new("2026-01-02", -1000, "one")])?
+        change_row(0) { mut r =>
+            r.approved = true
+            r.memo = "Lunch"
+        }
+        let before = Fake.world().rows[0].clone()
+        for (date, amount) in [(Option.Some("2026-01-09"), Option<i64>.None), (.None, .Some(-1500)), (.None, .Some(0))] {
+            change_row(0) { mut r => r = before.clone() }
+            BUDGET.update([ynab.SaveTransactionWithIdOrImportId { id: "t0", date: date.clone(), amount, approved: true }])?
+            assert Fake.world().rows[0] == Row { date: date.clone() ?? "2026-01-02", amount: amount ?? -1000, ..before.clone() }
+        }
+    }
+}
+
+test "deletes" {
+    provide { std.sys.Host, Outside.Fake } {
+        let _ = BUDGET.add([new("2026-01-02", -1000, "one"), new("2026-01-03", -2000, "two")])?
+        BUDGET.delete("t0")?
+        assert amounts() == [-2000]
+    }
+}
+
+test "lists plans, and the accounts that are open" {
+    provide { std.sys.Host, Outside.Fake } {
+        assert find_plans(" ynab-key\n")? == [Named { id: PLAN, name: "Household" }]
+        assert BUDGET.accounts()? == [Named { id: YNAB_A, name: "Current" }, Named { id: YNAB_B, name: "Savings" }]
+    }
+}
+
+test "errors are shown as the API describes them" {
+    provide { std.sys.Host, Outside.Fake } {
+        let wrong_key = try find_plans("wrong")
+        assert wrong_key.err() is .Some(e) && e.message == "YNAB returned 401: Unauthorized"
+        let wrong_secret = try Bank.sign_in(BankCredentials { secret_id: "id", secret_key: "wrong" })
+        assert wrong_secret.err() is .Some(e) && e.message == "GoCardless returned 401: No active account found"
+    }
+}
+
+layer Api.Says(status: u16, body: str): Api {
+    fn send(_request: ApiRequest) -> ApiAnswer fails { SyncError } { reply(status, body) }
+}
+
+fn message_for(status: u16, body: str) -> str {
+    provide { Api.Says(status, body) } {
+        match try find_plans("key") {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+    }
+}
+
+test "answers that make no sense are reported, but not shown" {
+    for body in ["", "<html>secret</html>", "[]", r#"{"data":{"plans":[{"id":"secret"}]}}"#] {
+        assert message_for(200, body) == "YNAB sent a response this version does not understand (status 200)"
+    }
+    for body in ["", "<html>secret</html>", "[\"secret\"]", r#"{"account":"secret"}"#, r#"{"error":{"id":"secret","detail":""}}"#] {
+        assert message_for(502, body) == "YNAB returned 502"
+    }
+    assert message_for(400, r#"{"summary":"Bad input"}"#) == "YNAB returned 400: Bad input"
+}
+
+fn as_error(service: Service, status: u16, kind: str) -> SyncError {
+    SyncError { message: "", fault: .Some(ApiFault { service, status, kind: if kind == "" { .None } else { .Some(kind.clone()) } }) }
+}
+
+test "only GoCardless can say that access to the bank has expired" {
+    assert as_error(.GoCardless, 401, "").access_expired()
+    assert as_error(.GoCardless, 401, "AccessExpiredError").access_expired()
+    assert !as_error(.GoCardless, 401, "AccountInactiveError").access_expired()
+    assert !as_error(.GoCardless, 429, "").access_expired()
+    assert !as_error(.Ynab, 401, "").access_expired()
+    assert !SyncError.new("Offline").access_expired()
+}
+
+fn sent_text(request: http.ClientRequest) -> str {
+    match request.body {
+        .Text { data } | .Json { data } => data.clone(),
+        _ => "",
+    }
+}
+
+test "requests carry what the APIs need" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Api.Live } {
+        http.ClientStubCtrl.on_get("/v1/plans", 200, r#"{"data":{"plans":[]}}"#)
+        http.ClientStubCtrl.on_patch("/v1/plans/$PLAN/transactions", 200, r#"{"data":{"transaction_ids":[]}}"#)
+        http.ClientStubCtrl.on_post("/api/v2/token/new/", 200, r#"{"access":"gc-token"}"#)
+
+        assert find_plans("ynab-key")? == []
+        BUDGET.update([ynab.SaveTransactionWithIdOrImportId { id: "t0", date: .None, amount: .Some(0), approved: true }])?
+        let _ = Bank.sign_in(BankCredentials { secret_id: "id", secret_key: "key" })?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://api.ynab.com/v1/plans"
+        assert sent[0].headers.get("authorization") == .Some("Bearer ynab-key")
+        assert sent[0].body is .Empty
+        assert sent[1].method is .Patch
+        assert sent_text(sent[1]) == r#"{"transactions":[{"id":"t0","amount":0,"approved":true}]}"#
+        assert sent[1].body is .Json { .. }
+        assert sent[2].url == "https://bankaccountdata.gocardless.com/api/v2/token/new/"
+        assert sent[2].headers.get("authorization") is .None
+        assert sent[2].timeout == TIMEOUT
+    }
+}
+
+test "having no answer is reported without the address, which holds account IDs" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Api.Live } {
+        let lost = try BUDGET.accounts()
+        assert lost.err() is .Some(e) && e.message.starts_with("Could not reach YNAB: ") && !e.message.contains(PLAN) && e.fault is .None
+    }
+}
+
+test "credentials that cannot be sent are reported" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), Api.Live } {
+        let refused = try find_plans("line\nbreak")
+        assert refused.err() is .Some(e) && e.message.contains("cannot be sent") && !e.message.contains("break")
+    }
+}

@@ -1,0 +1,58 @@
+namespace ynab_sync
+
+/// Syncs, and returns the exit code and what was written.
+fn sync_quietly(dir: str) -> (u8, str) needs { Api, std.sys.Clock, std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = sync_command(dir)
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        (code, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "the command says nothing if all went well" {
+    provide { std.sys.Host } { provide { Outside } {
+        set_today(day(TODAY))
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        bank_lists(BANK_A, [booked(TODAY, "-5.00")])
+        for _ in 0..2 { assert sync_quietly(home(td))? == (0, "") }
+        assert amounts() == [-5000]
+    } }
+}
+
+test "the command says what went wrong, and what to do" {
+    provide { std.sys.Host } { provide { Outside } {
+        set_today(day(TODAY))
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (code, said) = sync_quietly(home(td))? // Nothing is set up
+        assert code == 1 && said.starts_with("ynab-sync: ")
+
+        save_config(home(td), ready())?
+        bank_fails("/accounts/$BANK_A/transactions/", FakeError { status: 503, detail: "Institution service unavailable." })
+        let (code, said) = sync_quietly(home(td))?
+        assert code == 1 && said.starts_with("Not synced: ") && said.contains("503") && !said.contains("connect to your bank")
+
+        everything_works()
+        bank_fails("/accounts/$BANK_A/transactions/", FakeError { status: 401, detail: "Expired." })
+        let (code, said) = sync_quietly(home(td))?
+        assert code == 1 && said.contains("connect to your bank again")
+    } }
+}
+
+test "only one sync runs at a time" {
+    provide { std.sys.Host } { provide { Outside } {
+        set_today(day(TODAY))
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        bank_lists(BANK_A, [booked(TODAY, "-5.00")])
+        std.sys.Fs.with_lock(lock_path(home(td)), .Exclusive) { =>
+            assert error_of(try perform(home(td), .Sync)).contains("Another sync is running")
+        }?
+        assert Fake.world().requests == []
+        assert sync_quietly(home(td))? == (0, "")
+        assert amounts() == [-5000]
+    } }
+}

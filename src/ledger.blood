@@ -1,0 +1,211 @@
+/// Works out how YNAB has to change to agree with the bank again. Nothing here talks to anyone.
+namespace ynab_sync
+
+/// Where an imported transaction is in its life. It only ever moves down this list.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// In YNAB because the bank lists it.
+    Live
+    /// Replaced by another import, but still to be deleted from YNAB.
+    Superseded
+    /// Kept, so that its import ID is not used again.
+    Removed
+}
+
+/// A transaction this app added to YNAB, as the bank last described it.
+///
+/// The import ID has the form `YNAB:[milliunits]:[date]:[occurrence]`. YNAB's own file and direct
+/// imports use the same format, so those do not duplicate ours.
+@derive(Eq, Show)
+pub struct Imported {
+    pub import_id: str
+    pub seen: BankTransaction
+    /// The bank account that last listed it.
+    pub bank_account_id: str
+    pub state: State = .Live
+}
+
+/// Takes over how the bank describes it now.
+pub fn Imported.update(mut i: Imported, now: BankTransaction, bank_account_id: str) requires i.state is .Live {
+    i.seen = now.clone()
+    i.bank_account_id = bank_account_id.clone()
+}
+
+/// Records that another import has taken its place in YNAB.
+pub fn Imported.supersede(mut i: Imported) requires i.state is .Live {
+    i.state = .Superseded
+}
+
+/// Records that it is no longer in YNAB.
+pub fn Imported.remove(mut i: Imported) requires !(i.state is .Removed) {
+    i.state = .Removed
+}
+
+/// How the bank's list differs from what was imported. Transactions that were imported are given
+/// by their index.
+@derive(Eq, Show)
+pub struct Changes {
+    pub new: Vec<Imported> = []
+    pub withdrawn: Vec<u64> = []
+    pub changed: Vec<Change> = []
+}
+
+/// An imported transaction that now has another date or amount.
+@derive(Eq, Show)
+pub struct Change {
+    pub known: u64
+    pub now: BankTransaction
+}
+
+/// Compares what was imported with what the bank lists from a date onwards.
+///
+/// The bank's ID decides which transactions are the same. Where it is missing or repeated, the
+/// date, amount and payee do.
+///
+/// Updates the imported transactions to how the bank describes them now, except the changed ones,
+/// which depend on what YNAB allows. The new ones are returned, not added.
+pub fn reconcile(mut imported: Vec<Imported>, booked: Vec<BankTransaction>, bank_account_id: str, since: std.time.Date) -> Changes {
+    let live = [i for i in 0..imported.len() if imported[i].state is .Live]
+    let imported_ids = count_ids([imported[i].seen.bank_id.clone() for i in live])
+    let booked_ids = count_ids([txn.bank_id.clone() for txn in booked])
+
+    let known_by_id: Map<str, u64> = Map.new()
+    for i in live {
+        if imported[i].seen.bank_id is .Some(id) && is_usable(.Some(id.clone()), imported_ids, booked_ids) {
+            let _ = known_by_id.insert(id.clone(), i)
+        }
+    }
+
+    let fate: Vec<Fate> = [Fate.New for _ in booked]
+    let accounted_for: Vec<bool> = [false for _ in imported]
+    for b in 0..booked.len() {
+        let .Some(id) = booked[b].bank_id else { continue }
+        let .Some(i) = known_by_id.get_cloned(id) else { continue }
+        accounted_for[i] = true
+        let known = imported[i].seen.clone()
+        if known.date == booked[b].date && known.amount == booked[b].amount {
+            fate[b] = .Same(i)
+        } else if known.date >= since {
+            fate[b] = .Changed(i)
+        } else {
+            fate[b] = .Reused
+        }
+    }
+
+    // Of the others, two that both have an ID are different transactions. Those with an ID go
+    // first, as the ones without can still match what is left after this.
+    let without_id: Map<Look, Vec<u64>> = Map.new()
+    let with_id: Map<Look, Vec<u64>> = Map.new()
+    for n in 0..live.len() {
+        let i = live[live.len() - 1 - n] // Backwards, so that the oldest is the first to be taken
+        if accounted_for[i] { continue }
+        let known = imported[i].seen.clone()
+        if is_usable(known.bank_id, imported_ids, booked_ids) {
+            add_look(mut with_id, known, i)
+        } else {
+            add_look(mut without_id, known, i)
+        }
+    }
+    for has_id in [true, false] {
+        for b in 0..booked.len() {
+            if !(fate[b] is .New) || is_usable(booked[b].bank_id, imported_ids, booked_ids) != has_id { continue }
+            if take_look(mut without_id, booked[b]) is .Some(i) { fate[b] = .Same(i) }
+        }
+    }
+    for b in 0..booked.len() {
+        if !(fate[b] is .New) || is_usable(booked[b].bank_id, imported_ids, booked_ids) { continue }
+        if take_look(mut with_id, booked[b]) is .Some(i) { fate[b] = .Same(i) }
+    }
+
+    let changes = Changes {}
+    let unmatched: Vec<BankTransaction> = []
+    for b in 0..booked.len() {
+        match fate[b] {
+            .Same(i) => {
+                accounted_for[i] = true
+                imported[i].update(booked[b], bank_account_id)
+            }
+            .Changed(i) => changes.changed.push(Change { known: i, now: booked[b].clone() })
+            .New | .Reused => unmatched.push(booked[b].clone())
+        }
+    }
+    changes.new = number(unmatched, imported, bank_account_id)
+    // The bank has dropped the rest, unless it was not asked for them: another account may be
+    // connected now, and the first day may be incomplete.
+    changes.withdrawn = [i for i in live if !accounted_for[i] && imported[i].bank_account_id == bank_account_id && imported[i].seen.date > since]
+    changes
+}
+
+/// What a listed transaction turns out to be.
+@derive(Copy)
+priv enum Fate {
+    New
+    /// Its ID is that of a transaction from before the days asked for. The bank may be using the
+    /// ID again, so this counts as new.
+    Reused
+    Same(u64)
+    Changed(u64)
+}
+
+/// What decides whether two transactions without IDs are the same.
+@derive(Eq, Hash)
+priv struct Look { date: std.time.Date, amount: i64, payee: str }
+
+priv fn look(txn: BankTransaction) -> Look {
+    Look { date: txn.date, amount: txn.amount, payee: txn.payee.clone() }
+}
+
+priv fn add_look(mut waiting: Map<Look, Vec<u64>>, txn: BankTransaction, i: u64) {
+    let same = waiting.get_cloned(look(txn)) ?? []
+    same.push(i)
+    let _ = waiting.insert(look(txn), move same)
+}
+
+priv fn take_look(mut waiting: Map<Look, Vec<u64>>, txn: BankTransaction) -> Option<u64> {
+    let same = waiting.get_cloned(look(txn)) ?? []
+    let first = (try same.pop()).ok()
+    let _ = waiting.insert(look(txn), move same)
+    first
+}
+
+priv fn count_ids(ids: Vec<Option<str>>) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for id in ids {
+        if id is .Some(text) { let _ = counts.insert(text.clone(), (counts.get_cloned(text) ?? 0) + 1) }
+    }
+    counts
+}
+
+/// Whether an ID says which transaction this is: there is one, and neither list repeats it.
+priv fn is_usable(id: Option<str>, imported: Map<str, u64>, booked: Map<str, u64>) -> bool {
+    let .Some(text) = id else { return false }
+    (imported.get_cloned(text) ?? 0) <= 1 && (booked.get_cloned(text) ?? 0) <= 1
+}
+
+/// Gives each new transaction the next import ID that was never used.
+pub fn number(booked: Vec<BankTransaction>, imported: Vec<Imported>, bank_account_id: str) -> Vec<Imported> {
+    let used: Map<str, u64> = Map.new()
+    for known in imported {
+        let prefix = id_prefix(known.import_id)
+        let _ = next_occurrence(mut used, prefix)
+    }
+    [numbered(mut used, txn, bank_account_id) for txn in booked]
+}
+
+priv fn numbered(mut used: Map<str, u64>, txn: BankTransaction, bank_account_id: str) -> Imported {
+    let prefix = "YNAB:${txn.amount}:${txn.date}"
+    let import_id = "$prefix:${next_occurrence(mut used, prefix)}"
+    Imported { import_id, seen: txn.clone(), bank_account_id: bank_account_id.clone() }
+}
+
+priv fn next_occurrence(mut used: Map<str, u64>, prefix: str) -> u64 {
+    let n: u64 = (used.get_cloned(prefix) ?? 0) + 1
+    let _ = used.insert(prefix.clone(), n)
+    n
+}
+
+/// Everything before the last colon of an import ID.
+priv fn id_prefix(import_id: str) -> str {
+    let end = std.text.rfind(import_id, ":") ?? 0
+    import_id[0..end].clone()
+}

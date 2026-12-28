@@ -1,0 +1,59 @@
+/// What the tests share.
+namespace ynab_sync
+
+pub const BANK_A: str = "11111111-0000-4000-8000-000000000000"
+pub const BANK_B: str = "22222222-0000-4000-8000-000000000000"
+pub const BANK_NEW: str = "33333333-0000-4000-8000-000000000000"
+pub const CONNECTION: str = "44444444-0000-4000-8000-000000000000"
+pub const NEW_CONNECTION: str = "55555555-0000-4000-8000-000000000000"
+pub const PLAN: str = "99999999-0000-4000-8000-000000000000"
+pub const YNAB_A: str = "aaaaaaaa-0000-4000-8000-000000000000"
+pub const YNAB_B: str = "bbbbbbbb-0000-4000-8000-000000000000"
+pub const YNAB_CLOSED: str = "cccccccc-0000-4000-8000-000000000000"
+
+pub const TODAY: str = "2026-06-15"
+
+/// A date that a test knows to be one.
+pub fn day(text: str) -> std.time.Date {
+    assert whole_date(text) is .Some(_)
+    whole_date(text) ?? std.time.civil_from_days(0)
+}
+
+/// Sets the date.
+pub fn set_today(date: std.time.Date) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.seconds(std.time.days_from_civil(date) * 86_400 + 43_200))
+}
+
+pub fn mapping(bank: str, ynab: str) -> Mapping { Mapping { bank_account_id: bank.clone(), ynab_account_id: ynab.clone(), name: "" } }
+
+/// Everything set up, to sync one account from a date.
+pub fn ready(start: str = "2026-01-01") -> Config {
+    Config {
+        start_date: day(start), ynab_key: "ynab-key", plan_id: PLAN, secret_id: "id", secret_key: "key", institution_id: "CHASE_GB",
+        connection_id: CONNECTION, mapped_connection_id: CONNECTION, mappings: [mapping(BANK_A, YNAB_A)],
+    }
+}
+
+/// What the user would be told, or nothing if it worked.
+pub fn error_of<T>(result: Result<T, SyncError>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+/// A place for the app's files that does not exist yet, in a directory that is removed after the test.
+pub fn home(td: std.test.TempDir) -> str { std.path.join(td.path(), "ynab_sync") }
+
+/// A booked transaction as GoCardless returns it. `more` adds fields, or overrides them.
+pub fn booked(date: str, amount: str, more: str = "") -> str {
+    let fields: Vec<str> = ["\"transactionAmount\":{\"amount\":\"$amount\",\"currency\":\"GBP\"}"]
+    if !more.contains("\"bookingDate\"") { fields.push(pair("bookingDate", date)) }
+    if !more.contains("\"remittanceInformationUnstructured\"") { fields.push(pair("remittanceInformationUnstructured", "Shop")) }
+    if more != "" { fields.push(more.clone()) }
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// A field of a JSON object.
+pub fn pair(key: str, value: str) -> str { "\"$key\":\"$value\"" }

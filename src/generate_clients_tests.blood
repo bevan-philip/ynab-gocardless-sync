@@ -1,0 +1,89 @@
+namespace ynab_sync.generate_clients
+
+test "the clients are up to date" {
+    provide { std.sys.Host } {
+        for client in clients() {
+            // If not: blood run src/generate_clients.blood
+            assert std.sys.Fs.read_text(client.path())? == generate(client)?
+        }
+    }
+}
+
+/// A schema with one operation, whose answer has one property.
+fn small(property: str, more: str = "") -> str {
+    """
+    {
+        "paths": {"/things/{id}": {"get": {
+            "operationId": "getThing",
+            "parameters": [
+                {"name": "since", "in": "query", "schema": {"type": "string", "format": "date"}},
+                {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+                $more
+            ],
+            "responses": {"200": {"content": {"application/json": {"schema": {"$$ref": "#/components/schemas/Thing"}}}}}
+        }}},
+        "components": {"schemas": {
+            "Thing": {"allOf": [{"$$ref": "#/components/schemas/Base"}, {"required": ["theField"], "properties": {"theField": $property}}]},
+            "Base": {"properties": {"id": {"type": "string"}}},
+            "Maybe": {"type": ["object", "null"], "properties": {"id": {"type": "string"}}}
+        }}
+    }
+    """
+}
+
+fn small_client(fields: Vec<(str, str)>, operation: Operation) -> Client {
+    Client { name: "small", service: "Ynab", schema: "", operations: [operation.clone()], fields: fields.clone() }
+}
+
+fn getting() -> Operation { Operation { id: "getThing", name: "thing", query: ["since"] } }
+
+/// The client for it, or why there is none.
+fn made(client: Client, schema: str) -> str fails { std.json.Bad } {
+    match try generate_from(client, std.json.Value.parse(schema)?) {
+        .Ok(written) => written.clone(),
+        .Err(e) => "Refused: ${e.what}",
+    }
+}
+
+test "types follow the schema" {
+    for (property, expected) in [
+        (r#"{"type":"string"}"#, "str"),
+        (r#"{"type":"integer"}"#, "i64"),
+        (r#"{"type":"number"}"#, "f64"),
+        (r#"{"type":"boolean"}"#, "bool"),
+        (r#"{"type":["string","null"]}"#, "Option<str>"),
+        (r#"{"type":"string","nullable":true}"#, "Option<str>"),
+        (r#"{"type":"array","items":{"type":["integer","null"]}}"#, "Vec<Option<i64>>"),
+        (r##"{"$ref":"#/components/schemas/Maybe"}"##, "Option<Maybe>"),
+        (r##"{"allOf":[{"$ref":"#/components/schemas/Maybe"}]}"##, "Option<Maybe>"),
+        (r#"{"properties":{"id":{"type":"string"}}}"#, "ThingTheField"),
+    ] {
+        let fields: Vec<(str, str)> = [("Thing", "theField id id!")]
+        if expected.contains("Maybe") { fields.push(("Maybe", "id")) }
+        if expected == "ThingTheField" { fields.push(("ThingTheField", "id")) }
+        let written = made(small_client(fields, getting()), small(property))?
+        assert written.contains("@std.Json(rename: \"theField\") pub the_field: $expected\n")
+        assert written.contains("    pub id: Option<str>\n    pub id: str\n") // Not required, and marked as needed
+        assert written.contains("pub fn thing(token: str, id: str, since: std.time.Date) -> Thing ")
+        assert written.contains("path: \"/things/$${ynab_sync.url_part(id)}?since=$$since\"")
+    }
+}
+
+test "what cannot be made is refused" {
+    let text = r#"{"type":"string"}"#
+    let fields: Vec<(str, str)> = [("Thing", "theField")]
+    let cases: Vec<(Vec<(str, str)>, Operation, str, str)> = [
+        ([("Thing", "other")], getting(), small(text), "Thing has no other"),
+        ([], getting(), small(text), "what the app uses of Thing"),
+        ([("Thing", "theField"), ("Base", "id")], getting(), small(text), "Base is in `fields`, but no operation uses it"),
+        (fields.clone(), Operation { id: "getOther", ..getting() }, small(text), "no operation getOther"),
+        (fields.clone(), Operation { query: ["until"], ..getting() }, small(text), "until"),
+        (fields.clone(), getting(), small(text, r#",{"name":"key","in":"query","required":true}"#), "needs key"),
+        (fields.clone(), getting(), small(r#"{"type":"object"}"#), "a type that is not known"),
+        (fields.clone(), getting(), small(r##"{"$ref":"#/components/schemas/Gone"}"##), "no Gone"),
+    ]
+    for (fields, operation, schema, expected) in cases {
+        let refusal = made(small_client(fields, operation), schema)?
+        assert refusal.starts_with("Refused: ") && refusal.contains(expected)
+    }
+}

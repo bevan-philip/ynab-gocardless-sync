@@ -1,0 +1,271 @@
+/// What the user does before the first sync, as jobs that the window asks for.
+namespace ynab_sync
+
+/// Does a job that has to work.
+fn done(dir: str, move job: Job) -> Outcome needs { Api, Progress, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { SyncError } {
+    perform(dir, move job)?
+}
+
+/// Lets GoCardless have a connection, and accounts to go with it.
+fn link(id: str, accounts: Vec<str>, status: str = "LN") needs { Fake } {
+    let w = Fake.world()
+    w.connections = [c.clone() for c in w.connections if c.id != id]
+    w.connections.push(FakeConnection { id: id.clone(), accounts: accounts.clone(), status: status.clone() })
+    for account in accounts {
+        if [a.id.clone() for a in w.bank_accounts if a.id == account].len() == 0 { w.bank_accounts.push(FakeAccount { id: account.clone() }) }
+    }
+    Fake.put(w)
+}
+
+fn choices_of(dir: str) -> AccountChoices needs { Api, Progress, std.sys.Clock, std.sys.Fs } fails { SyncError } { load_choices(dir)? }
+
+test "setting everything up, from nothing to the first sync" {
+    provide { std.sys.Host } { provide { Outside } {
+        set_today(day(TODAY))
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = home(td)
+        assert done(dir, .FindPlans { ynab_key: "ynab-key" })? is .Plans(plans) && plans == [Named { id: PLAN, name: "Household" }]
+        let settings = Settings { ynab_key: " ynab-key\n", plan_id: PLAN, secret_id: "id ", secret_key: "key", start_date: "2026-01-01" }
+        let _ = done(dir, .SaveSettings(settings))?
+        assert done(dir, .FindBanks { country: " gb " })? is .Banks(banks) && [b.name.clone() for b in banks] == ["American Express", "Chase"]
+
+        let connected = done(dir, .Connect { institution_id: "CHASE_GB", replace: false })?
+        assert connected is .Connected(.Started { connection, .. }) && connection.link == "https://bank.example/$NEW_CONNECTION"
+        assert error_of(try choices_of(dir)).contains("was never completed")
+
+        link(NEW_CONNECTION, [BANK_A, BANK_B])
+        let choices = choices_of(dir)?
+        assert [a.name.clone() for a in choices.bank_accounts] == ["Current account", "Current account"]
+        assert choices.bank_accounts[0].number == "IBAN-$BANK_A" && choices.bank_accounts[0].balance == "12.34 GBP"
+        assert [n.name.clone() for n in choices.ynab_accounts] == ["Current", "Savings"]
+        assert choices.targets == [UNMAPPED, UNMAPPED]
+        choices.targets[0] = YNAB_A
+        let _ = done(dir, .SaveChoices(choices.clone()))?
+
+        bank_lists(BANK_A, [booked(TODAY, "-5.00")])
+        assert done(dir, .Sync)? is .Synced(result) && result == SyncResult { added: 1 }
+        assert done(dir, .Sync)? is .Synced(result) && result == SyncResult { duplicates: 1 }
+        assert amounts() == [-5000]
+    } }
+}
+
+test "settings are kept if the start date is wrong" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        for wrong in ["yesterday", "", "2026-02-30", "2026-1-1"] {
+            assert error_of(try save_settings(home(td), Settings { start_date: wrong.clone(), ..ready().settings() })).contains("start date")
+        }
+        assert load_config(home(td))? == ready()
+        // Saving what is shown changes nothing
+        assert save_settings(home(td), ready().settings())? == ready()
+        assert load_config(home(td))? == ready()
+    } }
+}
+
+test "a connection that works is only replaced if the user agrees" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        link(CONNECTION, [BANK_A])
+        assert connect_bank(home(td), "AMEX_GB", false)? == .WouldReplace { institution_id: "AMEX_GB" }
+        assert load_config(home(td))? == ready()
+
+        assert connect_bank(home(td), "AMEX_GB", true)? is .Started { .. }
+        // The mappings stay, but are not used until the user has checked them
+        assert load_config(home(td))? == Config { connection_id: NEW_CONNECTION, institution_id: "AMEX_GB", ..ready() }
+    } }
+}
+
+test "a connection that cannot be used is explained, and replaced without asking" {
+    for (status, problem) in [("EX", "has expired"), ("RJ", "was rejected"), ("SU", "was suspended"), ("GC", "was never completed")] {
+        provide { std.sys.Host } { provide { Outside } {
+            let td = std.test.TempDir.with_prefix("ynab-sync")?
+            defer std.test.TempDir.close_quiet(move td)
+            save_config(home(td), ready())?
+            link(CONNECTION, [BANK_A], status) // Even if it still lists accounts
+            let told = error_of(try choices_of(home(td)))
+            assert told.contains("Your bank connection $problem") && told.contains("onnect to your bank again")
+            assert told.contains("Open its link") == (status == "GC")
+            assert count_requests("/accounts/") == 0
+            assert check_connection(home(td))? is .Some(found) && found.status.problem() == .Some(problem.clone())
+            assert connect_bank(home(td), "CHASE_GB", false)? is .Started { .. }
+        } }
+    }
+}
+
+test "a connection that no longer exists is replaced without asking" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        assert check_connection(home(td))? is .None
+        assert error_of(try choices_of(home(td))).contains("no longer exists")
+        assert connect_bank(home(td), "CHASE_GB", false)? is .Started { .. }
+    } }
+}
+
+test "a connection that cannot be checked is not replaced" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        bank_fails("/requisitions/$CONNECTION", FakeError { status: 503, detail: "Institution service unavailable." })
+        assert error_of(try connect_bank(home(td), "CHASE_GB", false)).contains("503")
+        assert load_config(home(td))? == ready()
+    } }
+}
+
+test "a connection without accounts is reported" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        link(CONNECTION, [])
+        assert error_of(try choices_of(home(td))).contains("has no accounts")
+    } }
+}
+
+test "choices start as they were, and nothing is lost by saving them" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        // The second goes to an account that has been closed in YNAB
+        save_config(home(td), Config { mappings: [mapping(BANK_A, YNAB_A), mapping(BANK_B, YNAB_CLOSED)], ..ready() })?
+        link(CONNECTION, [BANK_A, BANK_B])
+        let choices = choices_of(home(td))?
+        assert choices.targets == [YNAB_A, YNAB_CLOSED]
+        assert choices.ynab_accounts[2].id == YNAB_CLOSED
+        let saved = save_choices(home(td), choices)?
+        assert [m.ynab_account_id.clone() for m in saved.mappings] == [YNAB_A, YNAB_CLOSED]
+        assert saved.mappings[0].name == "Current account"
+        assert load_config(home(td))? == saved
+    } }
+}
+
+test "a new connection is not synced until its accounts were chosen" {
+    provide { std.sys.Host } { provide { Outside } {
+        set_today(day(TODAY))
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        bank_lists(BANK_A, [booked(TODAY, "-5.00")])
+        let _ = done(home(td), .Sync)?
+
+        link(CONNECTION, [BANK_A], "EX")
+        let _ = connect_bank(home(td), "CHASE_GB", false)?
+        let requests = Fake.world().requests.len()
+        assert error_of(try perform(home(td), .Sync)).contains("Check them in Accounts first")
+        assert Fake.world().requests.len() == requests
+
+        // The bank account has another ID now, but is the same
+        link(NEW_CONNECTION, [BANK_NEW])
+        bank_lists(BANK_NEW, [booked(TODAY, "-5.00"), booked(TODAY, "7.50")])
+        let choices = choices_of(home(td))?
+        assert choices.targets == [UNMAPPED]
+        choices.targets[0] = YNAB_A
+        let saved = save_choices(home(td), choices)?
+        assert saved.mappings == [Mapping { bank_account_id: BANK_NEW, ynab_account_id: YNAB_A, name: "Current account" }]
+        let _ = done(home(td), .Sync)?
+        assert amounts() == [-5000, 7500]
+    } }
+}
+
+test "choices that would mix accounts, or are for an old connection, are refused" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        link(CONNECTION, [BANK_A, BANK_B])
+        let choices = choices_of(home(td))?
+        choices.targets = [YNAB_B, YNAB_B]
+        assert error_of(try save_choices(home(td), choices)).contains("More than one bank account goes to Savings")
+        choices.targets = [YNAB_B, UNMAPPED]
+        choices.connection_id = "old"
+        assert error_of(try save_choices(home(td), choices)).contains("Load them again")
+        assert load_config(home(td))? == ready()
+    } }
+}
+
+test "accounts can be chosen when the bank limits their details" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        link(CONNECTION, [BANK_A])
+        for part in ["details", "balances"] { bank_fails("/accounts/$BANK_A/$part", FakeError { status: 429, detail: "Try again in 60 seconds" }) }
+        assert choices_of(home(td))?.bank_accounts[0].name == "Sam"
+    } }
+}
+
+test "a country without banks is reported" {
+    provide { std.sys.Host } { provide { Outside } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        assert error_of(try find_banks(home(td), "zz")).contains("'zz'")
+    } }
+}
+
+test "only secure links are opened" {
+    provide { std.sys.Host } { provide { Outside } {
+        for link in ["", "file:///etc/passwd", "http://bank.example", "-e"] {
+            assert error_of(try perform("/nowhere", .OpenLink { url: link.clone() })).contains("Copy the link")
+        }
+    } }
+}
+
+test "the worker does jobs in order, tells how they go, and stops when the window closes" {
+    provide { std.sys.Host } { provide { Outside } {
+        set_today(day(TODAY))
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), ready())?
+        let jobs = std.sync.Channel.new<Job>(0)
+        let outcomes = std.sync.Channel.new<Outcome>(0)
+        defer std.sync.Channel.release(move outcomes)
+        defer std.sync.Channel.release(move jobs)
+        let _ = jobs.try_send(.LoadConfig)
+        let _ = jobs.try_send(.Sync)
+        let _ = jobs.try_send(.LoadChoices)
+        std.sync.Channel.close(jobs)
+        work(home(td), jobs, outcomes)
+
+        assert outcomes.try_recv().ok() is .Some(.Loaded(config)) && config == ready()
+        let steps: Vec<str> = []
+        while outcomes.try_recv().ok() is .Some(outcome) {
+            match outcome {
+                .Step(text) => steps.push(text.clone())
+                .Synced(result) => steps.push("added ${result.added}")
+                .Failed(message) => steps.push(message.clone())
+                _ => steps.push("something else")
+            }
+        }
+        assert steps.len() == 4
+        assert steps[0] == "Signing in" && steps[1].starts_with("Syncing ") && steps[2].contains("404") && steps[3] == "added 0"
+            || steps[2] == "added 0" && steps[3].contains("no longer exists")
+    } }
+}
+
+test "databases that cannot be used are reported" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        provide { Outside } {
+            save_config(home(td), ready())?
+            create_store(home(td))?
+            provide { sql.sqlite.Open(store_path(home(td)), .{}) } {
+                prepare_store()?
+                run_sql(["INSERT INTO schema_migrations (version, name, checksum) VALUES (9999, 'later', '')"])?
+            }
+            assert error_of(try perform(home(td), .Sync)).contains("newer version")
+
+            std.sys.Fs.write(store_path(home(td)), std.bytes.of_str("not a database".repeat(100)))?
+            assert error_of(try perform(home(td), .Sync)).starts_with("Could not use transactions.db: ")
+            assert Fake.world().requests == []
+        }
+    }
+}

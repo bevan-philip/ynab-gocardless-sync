@@ -1,0 +1,152 @@
+/// What the two APIs have in common: sending a request, and reading the answer or the error.
+namespace ynab_sync
+
+@derive(Copy, Eq, Show)
+pub enum Service { GoCardless, Ynab }
+
+pub fn Service.name(s: Service) -> str {
+    match s {
+        .GoCardless => "GoCardless",
+        .Ynab => "YNAB",
+    }
+}
+
+pub fn Service.base_url(s: Service) -> str {
+    match s {
+        .GoCardless => "https://bankaccountdata.gocardless.com/api/v2",
+        .Ynab => "https://api.ynab.com/v1",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Get, Post, Patch, Delete }
+
+/// A request to an API. `path` starts with a slash, and may have a query.
+pub struct ApiRequest {
+    pub service: Service
+    pub verb: Verb
+    pub path: str
+    pub token: str
+    /// JSON, or empty for none.
+    pub body: str = ""
+}
+
+/// Whatever the server answered, whether that is what was asked for or not.
+pub struct ApiAnswer {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+/// Everything that leaves this computer goes through here, so tests can stand in for both APIs.
+pub shareable service Api {
+    /// Fails only if there was no answer.
+    fn send(request: ApiRequest) -> ApiAnswer fails { SyncError }
+}
+
+/// Sends a request, and reads the answer as a `T`.
+pub fn call<T: std.Json>(request: ApiRequest) -> T needs { Api } fails { SyncError } {
+    let service = request.service
+    let answer = Api.send(request)?
+    if answer.status < 200 || answer.status > 299 { fail api_error(service, answer) }
+    try {
+        std.json.decode_bytes<T>(answer.body.view_of())?
+    } catch {
+        // Not where it went wrong: that could quote the answer
+        std.json.Bad { .. } => fail SyncError.new("${service.name()} sent a response this version does not understand (status ${answer.status})"),
+    }
+}
+
+@derive(std.Json)
+priv struct ErrorDetail {
+    detail: Option<str>
+    summary: Option<str>
+    r#type: Option<str>
+}
+
+/// YNAB nests its errors under `error`; GoCardless does not.
+@derive(std.Json)
+priv struct ErrorBody {
+    error: Option<ErrorDetail>
+    detail: Option<str>
+    summary: Option<str>
+    r#type: Option<str>
+}
+
+/// Shows only the status and the API's own description of the problem. The rest of the answer
+/// holds account IDs and bank data.
+priv fn api_error(service: Service, answer: ApiAnswer) -> SyncError {
+    let body = (try std.json.decode_bytes<ErrorBody>(answer.body.view_of())).ok()
+    let problem = match move body {
+        .None => ErrorDetail { detail: .None, summary: .None, r#type: .None },
+        .Some(b) => match b.error {
+            .Some(nested) => nested.clone(),
+            .None => ErrorDetail { detail: b.detail.clone(), summary: b.summary.clone(), r#type: b.r#type.clone() },
+        },
+    }
+    let message = "${service.name()} returned ${answer.status}"
+    let detail = first_text([problem.detail.clone(), problem.summary.clone()])
+    if detail is .Some(text) { message.push(": $text") }
+    SyncError { message, fault: .Some(ApiFault { service, status: answer.status, kind: problem.r#type.clone() }) }
+}
+
+/// Escapes text for use in a path or a query.
+pub fn url_part(text: str) -> str {
+    let escaped = ""
+    std.url.encode_component(mut escaped, text)
+    escaped
+}
+
+/// The first of these that is not missing or empty.
+priv fn first_text(texts: Vec<Option<str>>) -> Option<str> {
+    for text in texts {
+        if text is .Some(t) && t != "" { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Banks can be slow to answer GoCardless, which only answers after them.
+const TIMEOUT: http.ClientTimeout = http.ClientTimeout { headers_ms: 60_000, total_ms: 120_000 }
+
+/// Years of transactions can be more than the default limit.
+const MAX_ANSWER_BYTES: u64 = 64 * 1024 * 1024
+
+/// Sends requests over the network.
+pub layer Api.Live: Api needs { http.Client } {
+    fn send(request: ApiRequest) -> ApiAnswer fails { SyncError } {
+        let name = request.service.name()
+        try {
+            let response = http.Client.execute(to_http(request)?)?
+            ApiAnswer { status: response.status, body: std.slice.to_vec(response.bytes()) }
+        } catch {
+            // Not the whole error: it has the URL, and so account IDs
+            http.ClientError.Request { kind, .. } => fail SyncError.new("Could not reach $name: ${unreachable_reason(kind)}"),
+            http.ClientError.Response { kind, .. } => fail SyncError.new("Could not read the answer from $name: $kind"),
+            _ => fail SyncError.new("Your $name credentials have characters that cannot be sent. Please check them in Settings."),
+        }
+    }
+}
+
+priv fn to_http(request: ApiRequest) -> http.ClientRequest fails { http.InvalidHeader } {
+    let url = "${request.service.base_url()}${request.path}"
+    let r = match request.verb {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+        .Patch => http.ClientRequest.patch(url),
+        .Delete => http.ClientRequest.delete(url),
+    }
+    r = r.with_timeout(TIMEOUT).with_max_response_bytes(MAX_ANSWER_BYTES).with_header("Accept", "application/json")?
+    if request.token != "" { r = r.with_bearer(request.token)? }
+    if request.body != "" { r = r.with_json_body(request.body) }
+    r
+}
+
+priv fn unreachable_reason(kind: http.RequestError) -> str {
+    match kind {
+        .Dns { .. } => "its address could not be found. Are you online?",
+        .Connect { .. } => "the connection failed. Are you online?",
+        .Timeout { .. } => "it took too long to answer",
+        .Tls { detail, .. } => "the connection is not secure ($detail)",
+        .Transport { detail } | .BodyRead { detail } => "the connection was lost ($detail)",
+        _ => "$kind",
+    }
+}

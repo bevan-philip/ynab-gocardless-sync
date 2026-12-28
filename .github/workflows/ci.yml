@@ -10,33 +10,35 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BLOOD_CC: clang-19
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: latest-known
 
-      - name: Install locked dependencies
-        run: uv sync --locked
+      - name: Install build tools
+        run: |
+          scripts/install-build-tools.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check types and ownership
+        run: blood check --frozen --all-errors
       - name: Lint
-        run: uv run --no-sync ruff check
-      - name: Check formatting
-        run: uv run --no-sync ruff format --check
-      - name: Check types
-        run: uv run --no-sync ty check
+        run: blood lint --frozen
       - name: Run tests
-        run: uv run --no-sync pytest
-      - name: Build distributions
-        run: uv build
+        run: blood test --frozen
+      - name: Build
+        run: |
+          mkdir dist
+          blood build --frozen -o dist/ynab-sync
+          cp /usr/local/lib/libwgpu_native.so dist/
 
-      - name: Upload distributions
+      - name: Upload the app
         if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ynab-chase-sync
+          name: ynab-sync-linux-x86_64
           path: dist/
           if-no-files-found: error

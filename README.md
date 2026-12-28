@@ -1,66 +1,104 @@
 # YNAB Bank Sync Tool
 
-A command-line tool to sync bank transactions from Chase (via GoCardless) to YNAB (You Need a Budget).
+A desktop app to sync bank transactions from Chase (via GoCardless) to YNAB (You Need a Budget), written in [Blood](https://github.com/anomalyco/blood).
 
 > [!IMPORTANT]
-> GoCardless no longer accepts new signups for its Bank Account Data API. You can only use this tool if you already have an account with API access.
+> GoCardless no longer accepts new signups for its Bank Account Data API. You can only use this app if you already have an account with API access.
+
+> [!WARNING]
+> Blood is at an early stage, and its TLS implementation has not been audited. This app relies on it to protect your credentials and transactions on their way. It only supports TLS 1.3, and does not use HTTP proxies.
 
 ## Installation
 
+These steps are for Ubuntu 24.04 on x86-64. Blood also supports macOS, but this app has not been tried there.
+
 1. Clone this repository
-2. Install dependencies:
+2. Install Blood and what it needs to open a window. This uses `sudo` for system packages, and puts [wgpu-native](https://github.com/gfx-rs/wgpu-native) in `/usr/local`:
 
 ```bash
-uv sync
+scripts/install-build-tools.sh
 ```
 
-Run commands with `uv run`, as below, or activate the virtual environment and leave it out. To see them all:
+3. Build the app:
 
 ```bash
-uv run ynab-sync --help
+BLOOD_CC=clang-19 ~/.blood/bin/blood build -o ynab-sync
 ```
 
-## Configuration
+4. Open it:
+
+```bash
+./ynab-sync
+```
+
+The window needs a graphics driver with Vulkan. Without one, install `mesa-vulkan-drivers`.
+
+## Setting up
 
 You'll need:
-- YNAB API Key (from YNAB settings)
-- YNAB Budget ID (the first ID in the URL when viewing your budget in the browser)
+- A YNAB personal access token (from YNAB settings)
 - GoCardless Secret ID
 - GoCardless Secret Key
 
-Set up your credentials, and the date to import transactions from:
+The Sync tab tells you what to do next:
 
-```bash
-uv run ynab-sync configure
-```
-
-Connect to your bank through GoCardless:
-
-```bash
-uv run ynab-sync add-connection
-```
-
-Once you have completed the linking process, map your bank accounts to YNAB accounts:
-
-```bash
-uv run ynab-sync map-accounts
-```
-
-It asks for the YNAB account ID, which is the last ID in the URL when viewing an account in the browser. Each bank account needs its own YNAB account. Enter `unmapped` for accounts you don't want to sync.
+1. **Settings:** enter your credentials and the date to import transactions from. Press **Find plans** to choose your YNAB plan, then **Save settings**.
+2. **Bank:** press **Find banks**, and connect to yours. Give access on your bank's site, or send the link to your phone, and press **Check connection** when you are done.
+3. **Accounts:** press **Load accounts**, choose the YNAB account that each bank account goes to, and press **Save accounts**. Each bank account needs its own YNAB account.
 
 ## Usage
 
-To sync transactions:
+Press **Sync now** in the Sync tab.
 
-```bash
-uv run ynab-sync sync
-```
-
-It is safe to run this as often as you like: transactions that are already in YNAB are skipped.
+It is safe to do this as often as you like: transactions that are already in YNAB are skipped.
 
 Each sync also looks back 14 days, and corrects YNAB if your bank has added, changed or removed transactions since. See [what happens when my bank changes a transaction](#what-happens-when-my-bank-changes-a-transaction).
 
-It exits with an error if any account could not be synced, so it can be used from a scheduler such as cron.
+If an account could not be synced, the others still are, and the window says what went wrong. Closing the window during a sync lets it finish first.
+
+### Syncing on a schedule
+Once everything is set up in the window, this syncs without one:
+
+```bash
+./ynab-sync sync
+```
+
+It only writes something if there is something for you to do, and exits with 0 if every account was synced. If another sync is running, it stops with an error and changes nothing.
+
+With cron, which sends what it writes as mail if your system is set up for that, add a line such as this with `crontab -e`:
+
+```
+17 7,19 * * * /path/to/ynab-sync sync
+```
+
+With systemd, a timer also catches up if the computer was off. Put this in `~/.config/systemd/user/ynab-sync.service`:
+
+```ini
+[Service]
+Type=oneshot
+ExecStart=/path/to/ynab-sync sync
+```
+
+And this in `~/.config/systemd/user/ynab-sync.timer`:
+
+```ini
+[Timer]
+OnCalendar=*-*-* 07,19:17
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Then start it:
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now ynab-sync.timer
+```
+
+`journalctl --user -u ynab-sync` shows what it wrote. Syncs only run while you are logged in, unless you run `loginctl enable-linger`.
+
+Banks limit how often their data can be fetched, so do not sync more than a few times a day. You still have to renew access to your bank in the window.
 
 ## Security note
 These files are stored unencrypted on disk, readable only by your user:
@@ -84,8 +122,8 @@ Transactions that you delete in YNAB are not imported again.
 Pending transactions are not imported. They appear once your bank has booked them.
 
 ### Using Chase Bank UK
-- Chase Bank UK is the one bank this tool has been actually tested on.
-- You need to perform the actual linking process on your phone: so send the GoCardless link to your phone, somehow.
+- Chase Bank UK is the one bank this has been actually tested on, with the Python version of this app.
+- You need to perform the actual linking process on your phone: so send the link in the Bank tab to your phone, somehow.
 
 ### Does this link transactions between accounts?
 No, you'll have to manually link those transactions in YNAB. This sadly also means it'll duplicate transactions between accounts on both ends.
@@ -96,40 +134,35 @@ No, you'll have to manually link those transactions in YNAB. This sadly also mea
 Banks limit how often GoCardless can fetch each account, [to as few as four times a day](https://docs.gocardless.com/docs/bank-account-data). If you reach the limit, the error says how long to wait. See also [how your usage is calculated](https://bankaccountdata.zendesk.com/hc/en-gb/articles/11528933493916-Bank-Account-Data-API-Usage-how-is-your-usage-number-calculated).
 
 ### Renewing API access
-Access to your bank expires, after 90 days by default, and `sync` will tell you when it has. Run `add-connection` again, and then `map-accounts`. In between, `sync` stops with an error, because it does not know the accounts of the new connection yet.
+Access to your bank expires, after 90 days by default, and the Sync tab will tell you when it has. Connect to your bank again in Bank, and then check your accounts in Accounts. In between, the app does not sync, because it does not know the accounts of the new connection yet.
 
-### Upgrading from a version that used config.yaml
-Settings are now in `config.toml`, and the old file is not read. Run `configure`, `add-connection` and `map-accounts` again, and delete `config.yaml`, as it still holds your API keys.
+### Upgrading from the command-line version
+This is a new app, which does not continue from the files of the old one. Move `~/.ynab_sync` somewhere else, and set up again. Use a recent start date: older transactions that you have since changed may be imported again. Delete the old files when you no longer need them, as they hold your API keys.
 
 ## Development
 
 GitHub Actions runs these checks on pull requests and pushes to `main`:
 
 ```bash
-uv sync --locked
-uv run ruff check
-uv run ruff format --check
-uv run ty check
-uv run pytest
-uv build
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=clang-19
+blood check --frozen --all-errors
+blood lint --frozen
+blood test --frozen
+blood build --frozen -o ynab-sync
 ```
 
-Some tests use [Hypothesis](https://hypothesis.readthedocs.io/en/latest/) to try random examples, so they can find a new failure in code that has not changed. It shows the simplest example it can find, and tries it again on the next run. On GitHub Actions the examples are the same each time.
+After a successful push to `main`, download the app from the `ynab-sync-linux-x86_64` artifact on the workflow run's summary page. Put `libwgpu_native.so` in `/usr/local/lib`, and make `ynab-sync` executable.
 
-After a successful push to `main`, download the wheel and source archive from the `ynab-chase-sync` artifact on the workflow run's summary page.
+Everything is in `src/`, and tests are in the `_tests.blood` file next to what they test. `worker.blood` does the slow work away from the window. All requests go through the `Api` service in `api.blood`, which the tests replace with the fakes in `fakes_tests.blood`.
 
-The API clients in `ynab_sync/ynab_api` and `ynab_sync/gocardless_api` are generated from the schemas in `schema/`. To update them, replace a schema with the current one from [YNAB](https://api.ynab.com) or [GoCardless](https://bankaccountdata.gocardless.com/api/v2/swagger.json), and run:
+`gocardless_client.blood` and `ynab_client.blood` are generated from the OpenAPI schemas in `schema/`. To update an API, replace its schema with the current one from [YNAB](https://api.ynab.com) or [GoCardless](https://bankaccountdata.gocardless.com/api/v2/swagger.json). To call another endpoint or read another field, add it to `clients` in `generate_clients.blood`. Then write the clients again:
 
 ```bash
-uv run scripts/generate_clients.py
+blood run src/generate_clients.blood
 ```
 
-The tables of `transactions.db` are defined in `ynab_sync/tables.py`, and [Alembic](https://alembic.sqlalchemy.org) migrations in `ynab_sync/migrations` create and change them. `sync` applies the ones a database is missing. After changing a table, generate the next migration, with the next number, and check what it does:
+A test fails if they are out of date. The tests also check what is sent to the APIs, and what the fakes answer, against the same schemas.
 
-```bash
-uv run alembic upgrade head
-uv run alembic revision --autogenerate --rev-id 0005 -m "describe the change"
-uv run ruff format
-```
+Some tests try random examples, from a fixed seed. When one fails, it shows the simplest example it could find. To look for new failures, change the seed in the test.
 
-These commands compare the tables with a scratch database, `alembic-scratch.db`, and never touch your own. Delete it if you edit a migration that it already has.
+The tables of `transactions.db` are made by `MIGRATIONS` in `store.blood`, which Blood's `sql.migrate` applies. To change a table, add a migration with the next version, and never edit one that was released: databases that already have it would be refused.

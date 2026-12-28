@@ -1,0 +1,168 @@
+/// Draws the window without a screen, and uses it.
+namespace ynab_sync
+
+/// A window, and the app and jobs behind it.
+struct Desk {
+    app: App
+    scene: ui.Scene<Msg>
+    shell: ui.FakeShell
+    asked: Vec<str>
+}
+
+fn Desk.open(app: App) -> Desk {
+    let desk = Desk { app: app.clone(), scene: ui.Scene.open<Msg>(4096, 720.0, 680.0), shell: ui.FakeShell {}, asked: [] }
+    desk.draw()
+    desk
+}
+
+fn Desk.draw(mut d: Desk) {
+    d.scene.invalidate() // The app may have changed without any input
+    let _ = d.scene.step_with(d.app, mut d.shell, ui.OutlineText {}, { a, mut v => a.draw(mut v) })
+}
+
+/// What has this path in the main part of the window, below any dialog.
+fn at(path: [str]) -> ui.Id {
+    let id = ui.key("root").child("main")
+    for part in path { id = id.child(part) }
+    id
+}
+
+fn Desk.shows(d: Desk, path: [str]) -> bool { d.scene.rect_of(at(path)) is .Some(_) }
+
+/// Presses what is there, and does nothing about the job that it starts but note it.
+fn Desk.press(mut d: Desk, path: [str]) {
+    assert d.shows(path)
+    d.input(.Activate { id: at(path) })
+}
+
+fn Desk.input(mut d: Desk, input: ui.Input) {
+    d.scene.input_with(mut d.app, input, { a, mut v => a.draw(mut v) }, { mut a, move msg, move cmds =>
+        let _ = a.on(msg)
+        move cmds
+    })
+    d.draw()
+}
+
+/// Clicks in the middle of what has this ID.
+fn Desk.click(mut d: Desk, id: ui.Id) {
+    assert d.scene.rect_of(id) is .Some(_)
+    if d.scene.rect_of(id) is .Some(r) {
+        d.input(.Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+        d.input(.Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    }
+}
+
+/// The parts of a tab's page.
+fn page(path: [str]) -> Vec<str> {
+    let parts: Vec<str> = ["page"]
+    for part in path { parts.push(part.clone()) }
+    parts
+}
+
+fn everything_loaded() -> App {
+    let app = opened(ready())
+    app.receive(.Choices(some_choices()))
+    app.receive(.Checked(.Some(Connection { id: CONNECTION, status: .Incomplete, link: "https://bank.example", accounts: [] })))
+    app.receive(.Banks([Institution { id: "CHASE_GB", name: "Chase", history_days: "730" }]))
+    app.receive(.Synced(SyncResult { added: 1, updated: 2, deleted: 3, failures: ["Current account: Offline"], access_expired: true }))
+    app
+}
+
+test "starts with what there is to do" {
+    let desk = Desk.open(opened(Config { start_date: day("2026-01-01") }))
+    assert desk.shows(page(["todo", "go"])) && !desk.shows(page(["sync", "now"]))
+    desk.press(page(["todo", "go"]))
+    assert desk.app.tab == .Settings
+    assert desk.shows(page(["ynab", "key", "input"])) && desk.shows(page(["save"]))
+}
+
+test "syncs at the press of a button, but only once at a time" {
+    let desk = Desk.open(opened(ready()))
+    desk.press(page(["sync", "now"]))
+    assert desk.app.busy && desk.app.step == "Starting"
+    assert desk.shows(["status", "step"])
+    desk.app.step = "Signing in"
+    desk.press(page(["sync", "now"]))
+    assert desk.app.step == "Signing in"
+}
+
+test "shows how a sync went, and leads to the bank if access has expired" {
+    let desk = Desk.open(everything_loaded())
+    assert desk.shows(page(["result"])) && desk.shows(page(["failures"]))
+    desk.press(page(["reconnect"]))
+    assert desk.app.tab == .Bank
+    assert desk.shows(page(["connection", "link"]))
+}
+
+test "every tab can be drawn, with and without anything in it" {
+    for app in [everything_loaded(), opened(ready()), opened(Config { start_date: day("2026-01-01") }), App.start().0.clone()] {
+        for tab in TABS {
+            let one = app.clone()
+            one.tab = tab
+            one.error = "Offline"
+            let desk = Desk.open(one)
+            assert desk.shows(["tabs"]) && desk.shows(["error"])
+            desk.press(["error", "dismiss"])
+            assert !desk.shows(["error"])
+        }
+    }
+}
+
+test "the settings can be loaded again if that failed" {
+    let (app, _first) = App.start()
+    app.receive(.Failed("config.toml is not valid TOML"))
+    let desk = Desk.open(app)
+    desk.press(page(["retry"]))
+    assert desk.app.busy
+}
+
+test "the tabs can be clicked" {
+    let desk = Desk.open(opened(ready()))
+    for i in [3u64, 1, 2, 0] {
+        desk.click(at(["tabs", "items"]).index(i).child("tab"))
+        assert desk.app.tab == TABS[i]
+    }
+}
+
+test "secrets are typed into a field that hides them" {
+    let desk = Desk.open(opened(Config { start_date: day("2026-01-01") }))
+    let _ = desk.app.on(.Go(.Settings))
+    desk.draw()
+    desk.input(.Focus { id: at(page(["ynab", "key", "input"])) })
+    for text in ["to", "k", "en"] { desk.input(.Commit { text: text.clone() }) }
+    assert desk.app.form.ynab_key == "token"
+    desk.input(.Key { key: .Backspace })
+    assert desk.app.form.ynab_key == ""
+}
+
+test "an account is chosen from a list that opens" {
+    let app = everything_loaded()
+    let _ = app.on(.Go(.Accounts))
+    let desk = Desk.open(app)
+    let card = at(["page"]).index(1).child("account")
+    let option = card.child("options").index(2).child("option")
+    assert desk.scene.rect_of(option) is .None
+    desk.click(card.child("target").child("trigger").child("action"))
+    desk.click(option)
+    assert desk.app.choices is .Some(choices) && choices.targets == [YNAB_A, YNAB_B]
+    assert desk.scene.rect_of(option) is .None
+}
+
+test "replacing a connection is asked about above everything else" {
+    let app = opened(ready())
+    let _ = app.on(.Go(.Bank))
+    app.receive(.Connected(.WouldReplace { institution_id: "AMEX_GB" }))
+    let desk = Desk.open(app)
+    let dialog = ui.key("root").child("replace")
+    let answers = dialog.child("center").child("middle").child("panel").child("answers")
+    // It covers the window, so that nothing below can be clicked
+    assert desk.scene.rect_of(dialog) == desk.scene.rect_of(ui.key("root"))
+    desk.click(answers.child("no"))
+    assert desk.app.replacing_with is .None && !desk.app.busy
+    assert desk.scene.rect_of(dialog) is .None
+
+    desk.app.receive(.Connected(.WouldReplace { institution_id: "AMEX_GB" }))
+    desk.draw()
+    desk.click(answers.child("yes"))
+    assert desk.app.busy && desk.app.step == "Connecting to your bank"
+}

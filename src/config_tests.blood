@@ -1,0 +1,213 @@
+namespace ynab_sync
+
+/// Writes a configuration file as the user would, readable by all.
+fn write_by_hand(dir: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o755)? }
+    std.sys.Fs.write(config_path(dir), std.bytes.of_str(content))?
+    let fd = std.sys.Fs.open(config_path(dir), .Append)?
+    let set = try std.sys.set_file_mode(fd, 0o644)
+    std.sys.close_quiet(move fd)
+    set?
+}
+
+fn full_config() -> Config {
+    Config {
+        start_date: day("2026-01-01"), ynab_key: "key", plan_id: "plan", secret_id: "id", secret_key: "s \"quoted\" \\ é",
+        institution_id: "bank", connection_id: "new", mapped_connection_id: "old",
+        mappings: [
+            Mapping { bank_account_id: "bank account", ynab_account_id: "ynab account", name: "Joint" },
+            Mapping { bank_account_id: "b.c", ynab_account_id: UNMAPPED, name: "" },
+        ],
+    }
+}
+
+fn permissions(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u32() & 0o777
+}
+
+test "a saved config is private, even if it was not before" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), full_config())?
+        assert permissions(home(td))? == 0o700
+        assert permissions(config_path(home(td)))? == 0o600
+
+        std.sys.Fs.remove(config_path(home(td)))?
+        write_by_hand(home(td), "")?
+        assert permissions(config_path(home(td)))? == 0o644
+        save_config(home(td), full_config())?
+        assert permissions(config_path(home(td)))? == 0o600
+    }
+}
+
+layer std.sys.Fs.ReadOnly: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, _bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    ..
+}
+
+test "a failed save keeps the old config" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), full_config())?
+        provide { std.sys.Fs.ReadOnly } {
+            assert error_of(try save_config(home(td), ready())).starts_with("Could not save ")
+        }
+        assert load_config(home(td))? == full_config()
+        assert std.sys.Fs.list(home(td))?.len() == 1
+    }
+}
+
+test "missing parts are filled in" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test } {
+        set_today(day("2026-06-15"))
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        let filled_in = Config { start_date: day("2026-06-08") }
+        assert load_config(home(td))? == filled_in
+        for content in ["", "[ynab]"] {
+            write_by_hand(home(td), content)?
+            assert load_config(home(td))? == filled_in
+        }
+    } }
+}
+
+fn load_text(content: str) -> Config needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { SyncError, std.sys.IoError } {
+    let td = std.test.TempDir.with_prefix("ynab-sync")?
+    defer std.test.TempDir.close_quiet(move td)
+    write_by_hand(home(td), content)?
+    match try load_config(home(td)) {
+        .Ok(config) => config.clone(),
+        // The directory has a random name, which can contain anything
+        .Err(e) => fail SyncError.new(e.message.replace(home(td), "")),
+    }
+}
+
+/// What the user is told about the file, or nothing if it can be read.
+fn problem_with(content: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = load_text(content)?
+        ""
+    } catch {
+        SyncError { message, .. } => message.clone(),
+        std.sys.IoError { kind, path, .. } => fail std.sys.io(kind, path),
+    }
+}
+
+test "an invalid config is reported without quoting it" {
+    provide { std.sys.Host } {
+        let problem = problem_with("api_key = 'secret\n")?
+        assert problem.contains("not valid TOML") && !problem.contains("secret")
+    }
+}
+
+test "dates may have quotes" {
+    provide { std.sys.Host } {
+        for written in ["2025-03-09", "'2025-03-09'", "2025-03-09 12:30:00"] {
+            assert load_text("sync_start_date = $written\n")?.start_date == day("2025-03-09")
+        }
+        for content in ["sync_start_date = 'soon'", "sync_start_date = 9"] {
+            assert problem_with(content)?.contains("not like 2023-01-01")
+        }
+    }
+}
+
+test "settings of the wrong kind are reported without quoting them" {
+    provide { std.sys.Host } {
+        for (content, expected) in [
+            ("ynab = 'secret'", "for ynab"),
+            ("account_mappings = ['secret']", "for account_mappings"),
+            ("ynab = {api_key = 83}", "api_key in ynab that is not text"),
+            ("account_mappings = {account = ['secret']}", "account in account_mappings that is not text"),
+        ] {
+            let problem = problem_with(content)?
+            assert problem.contains(expected) && !problem.contains("secret") && !problem.contains("83")
+        }
+    }
+}
+
+test "everything that is saved is loaded again" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        save_config(home(td), full_config())?
+        assert load_config(home(td))? == full_config()
+        save_config(home(td), ready())? // Nothing of the first is left
+        assert load_config(home(td))? == ready()
+    }
+}
+
+test "any credential is loaded as it was saved" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = home(td)
+        verify.property(seed: 1, trials: 200) { mut t =>
+            let config = ready()
+            config.ynab_key = t.utf8(20)
+            config.mappings[0].name = t.utf8(20)
+            t.show("key", config.ynab_key.clone())
+            t.show("name", config.mappings[0].name.clone())
+            try {
+                save_config(dir, config)?
+                load_config(dir)? == config
+            } catch {
+                SyncError { message, .. } => {
+                    t.show("problem", message)
+                    false
+                }
+            }
+        }
+    }
+}
+
+test "saving keeps comments, but not what was removed" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        write_by_hand(home(td), """
+            # My settings
+            [ynab]
+            api_key = "old"  # Expires in May
+            old_setting = "x"
+
+            [account_mappings]
+            # Joint account
+            one = "a"
+            two = "b"
+            """)?
+        let config = load_config(home(td))?
+        config.ynab_key = "new"
+        config.mappings = [mapping("one", "c")]
+        save_config(home(td), config)?
+
+        assert load_config(home(td))? == config
+        let text = std.sys.Fs.read_text(config_path(home(td)))?
+        for kept in ["api_key = \"new\"  # Expires in May", "# My settings", "# Joint account"] { assert text.contains(kept) }
+        assert !text.contains("old_setting") && !text.contains("two")
+    }
+}
+
+test "reads every setting" {
+    provide { std.sys.Host } {
+        let config = load_text("""
+            sync_start_date = 2026-01-01
+
+            [ynab]
+            api_key = "ynab-key"
+            budget_id = "$PLAN"
+
+            [gocardless]
+            secret_id = "id"
+            secret_key = "key"
+            institution_id = "CHASE_GB"
+            requisition_id = "$CONNECTION"
+            mapped_requisition_id = "$CONNECTION"
+
+            [account_mappings]
+            $BANK_A = "$YNAB_A"
+            """)?
+        assert config == ready()
+    }
+}

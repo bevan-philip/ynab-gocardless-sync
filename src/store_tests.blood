@@ -1,0 +1,143 @@
+namespace ynab_sync
+
+const KNOWN_ID: str = "YNAB:-1000:2026-01-02:1"
+
+fn known() -> Imported {
+    Imported {
+        import_id: KNOWN_ID, bank_account_id: "bank", state: .Live,
+        seen: BankTransaction { date: day("2026-01-02"), amount: -1000, payee: "Shop", bank_id: .Some("id-1") },
+    }
+}
+
+test "remembers each account's transactions" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        prepare_store()?
+        let other = known()
+        other.seen.bank_id = .None
+        other.state = .Removed
+        save_imported(YNAB_A, [known()])?
+        save_imported(YNAB_B, [other.clone()])?
+        assert load_imported(YNAB_A)? == [known()]
+        assert load_imported(YNAB_B)? == [other]
+    }
+}
+
+test "saving again updates, and keeps the order" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        prepare_store()?
+        let second = known()
+        second.import_id = "YNAB:-1000:2026-01-02:0"
+        let renamed = known()
+        renamed.seen.payee = "Shop Ltd"
+        save_imported(YNAB_A, [known(), second.clone()])?
+        save_imported(YNAB_A, [renamed.clone()])?
+        assert load_imported(YNAB_A)? == [renamed, second]
+    }
+}
+
+test "a failed save changes nothing" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        prepare_store()?
+        save_imported(YNAB_A, [known()])?
+        let _ = sql"CREATE TRIGGER refuse BEFORE INSERT ON imported_transaction WHEN new.payee = 'Bad' BEGIN SELECT RAISE(ABORT, 'refused'); END".exec()?
+        let changed = known()
+        changed.seen.amount = -1
+        let bad = known()
+        bad.import_id = "other"
+        bad.seen.payee = "Bad"
+        assert error_of(try save_imported(YNAB_A, [changed, bad])) != ""
+        assert load_imported(YNAB_A)? == [known()]
+    }
+}
+
+test "remembers when each account was last synced, from which start date" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        prepare_store()?
+        let start = day("2026-01-01")
+        record_sync(YNAB_A, start, day("2026-02-01"))?
+        record_sync(YNAB_A, start, day("2026-02-02"))?
+        assert last_sync(YNAB_A, start)? == .Some(day("2026-02-02"))
+        assert last_sync(YNAB_B, start)? is .None
+        assert last_sync(YNAB_A, day("2025-12-01"))? is .None
+    }
+}
+
+test "the database is private" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("ynab-sync")?
+        defer std.test.TempDir.close_quiet(move td)
+        create_store(home(td))?
+        provide { sql.sqlite.Open(store_path(home(td)), .{}) } { prepare_store()? }
+        create_store(home(td))? // And keeps what is there
+        provide { sql.sqlite.Open(store_path(home(td)), .{}) } { assert load_imported(YNAB_A)? == [] }
+        assert permissions(home(td))? == 0o700
+        assert permissions(store_path(home(td)))? == 0o600
+    }
+}
+
+fn run_sql(statements: [str]) needs { sql.Db } fails { sql.Error } {
+    for statement in statements { let _ = sql"${sql.unsafe_raw(statement)}".exec()? }
+}
+
+test "opening it again keeps what is there" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        for _ in 0..2 {
+            prepare_store()?
+            save_imported(YNAB_A, [known()])?
+        }
+        prepare_store()?
+        assert load_imported(YNAB_A)? == [known()]
+    }
+}
+
+/// Empties the database.
+fn forget() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM imported_transaction".exec()?
+    let _ = sql"DELETE FROM account_sync".exec()?
+}
+
+fn draw_known(mut t: std.Tape) -> Imported {
+    Imported {
+        import_id: "${t.pick(3)}", // So that some are saved again
+        bank_account_id: t.utf8(8),
+        state: [State.Live, .Superseded, .Removed][t.pick(3)],
+        seen: BankTransaction {
+            date: std.time.civil_from_days(t.int_span(-719_162, 2_932_896)), // Years 1 to 9999
+            amount: t.int_span(std.i64.MIN, std.i64.MAX),
+            payee: t.utf8(8),
+            bank_id: if t.bool() { .Some(t.utf8(8)) } else { .None },
+        },
+    }
+}
+
+test "loads what was last saved" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Fixed } {
+        prepare_store()?
+        verify.property(seed: 1, trials: 500) { mut t =>
+            try {
+                forget()?
+                let expected: Vec<Vec<Imported>> = [[], []] // Like the store, these keep the order of the first import
+                for _ in 0..t.pick(6) {
+                    let account = t.pick(2)
+                    let saved = t.vec<Imported>(4) { mut t => draw_known(mut t) }
+                    save_imported(if account == 0 { YNAB_A } else { YNAB_B }, saved)?
+                    for k in saved {
+                        let at = Option<u64>.None
+                        for i in 0..expected[account].len() { if expected[account][i].import_id == k.import_id { at = .Some(i) } }
+                        if at is .Some(i) { expected[account][i] = k.clone() } else { expected[account].push(k.clone()) }
+                    }
+                }
+                load_imported(YNAB_A)? == expected[0] && load_imported(YNAB_B)? == expected[1]
+            } catch {
+                SyncError { message, .. } => {
+                    t.show("problem", message)
+                    false
+                }
+                e => {
+                    t.show("problem", "$e")
+                    false
+                }
+            }
+        }
+    }
+}
