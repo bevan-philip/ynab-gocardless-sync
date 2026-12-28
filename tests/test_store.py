@@ -81,7 +81,7 @@ def test_unusable_databases_are_reported(database):
         contents()
 
     database.write_text("not a database" * 100)
-    with pytest.raises(SyncError, match="Could not use"):
+    with pytest.raises(SyncError, match=r"Could not use .*: file is not a database$"):
         contents()
 
 

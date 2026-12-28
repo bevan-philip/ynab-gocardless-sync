@@ -1,6 +1,6 @@
 """Brings a database up to date with the tables."""
 
-import sqlite3
+from sqlalchemy import Connection
 
 from ynab_sync.errors import SyncError
 
@@ -23,11 +23,11 @@ CREATE TABLE imported_transaction (
 ]
 
 
-def upgrade(db: sqlite3.Connection) -> None:
-    """Apply the migrations a database does not have yet."""
-    [version] = db.execute("PRAGMA user_version").fetchone()
+def upgrade(connection: Connection) -> None:
+    """Apply the migrations a database does not have yet, as part of the connection's transaction."""
+    version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
     if version > len(MIGRATIONS):
-        [_, _, file] = db.execute("PRAGMA database_list").fetchone()
-        raise SyncError(f"{file} was written by a newer version of ynab-sync")
+        raise SyncError(f"{connection.engine.url.database} was written by a newer version of ynab-sync")
     for number, migration in enumerate(MIGRATIONS[version:], version + 1):
-        db.executescript(f"BEGIN; {migration} PRAGMA user_version = {number}; COMMIT;")
+        connection.exec_driver_sql(migration)
+        connection.exec_driver_sql(f"PRAGMA user_version = {number}")

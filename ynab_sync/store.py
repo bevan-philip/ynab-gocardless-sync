@@ -1,13 +1,17 @@
 """Remembers which transactions were imported, between syncs, in a SQLite database."""
 
-import sqlite3
 from collections.abc import Generator
-from contextlib import closing, contextmanager
-from datetime import date
+from contextlib import contextmanager
+from functools import cached_property
+
+from sqlalchemy import Engine, NullPool, create_engine, select, text
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from . import config, migrations
 from .errors import SyncError
 from .ledger import ImportedTransaction
+from .tables import ImportedTransactionRow
 
 
 class TransactionStore:
@@ -18,58 +22,64 @@ class TransactionStore:
 
     def load(self, ynab_account_id: str) -> list[ImportedTransaction]:
         """Get everything imported into an account, oldest import first."""
-        with self._connect() as db:
-            rows = db.execute(
-                "SELECT import_id, date, amount, payee, bank_id, bank_account_id, removed, replaced"
-                " FROM imported_transaction WHERE ynab_account_id = ? ORDER BY rowid",
-                (ynab_account_id,),
-            ).fetchall()
-        return [
-            ImportedTransaction(
-                import_id=import_id,
-                date=date.fromisoformat(booked_on),
-                amount=amount,
-                payee=payee,
-                bank_id=bank_id,
-                bank_account_id=bank_account_id,
-                removed=bool(removed),
-                replaced=bool(replaced),
+        with self._transaction() as session:
+            rows = session.scalars(
+                select(ImportedTransactionRow)
+                .where(ImportedTransactionRow.ynab_account_id == ynab_account_id)
+                .order_by(text("rowid"))
             )
-            for import_id, booked_on, amount, payee, bank_id, bank_account_id, removed, replaced in rows
-        ]
+            return [
+                ImportedTransaction(
+                    import_id=row.import_id,
+                    date=row.date,
+                    amount=row.amount,
+                    payee=row.payee,
+                    bank_id=row.bank_id,
+                    bank_account_id=row.bank_account_id,
+                    removed=row.removed,
+                    replaced=row.replaced,
+                )
+                for row in rows
+            ]
 
     def save(self, ynab_account_id: str, transactions: list[ImportedTransaction]) -> None:
         """Add or update an account's transactions, all or none of them."""
-        rows = [
-            (
-                ynab_account_id,
-                txn.import_id,
-                txn.date.isoformat(),
-                txn.amount,
-                txn.payee,
-                txn.bank_id,
-                txn.bank_account_id,
-                int(txn.removed),
-                int(txn.replaced),
-            )
-            for txn in transactions
-        ]
-        with self._connect() as db, db:  # The second one commits, or rolls back on an error
-            db.executemany(
-                "INSERT INTO imported_transaction VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT DO UPDATE SET date = excluded.date, amount = excluded.amount, payee = excluded.payee,"
-                " bank_id = excluded.bank_id, bank_account_id = excluded.bank_account_id,"
-                " removed = excluded.removed, replaced = excluded.replaced",
-                rows,
-            )
+        with self._transaction() as session:
+            for txn in transactions:
+                session.merge(
+                    ImportedTransactionRow(
+                        ynab_account_id=ynab_account_id,
+                        import_id=txn.import_id,
+                        date=txn.date,
+                        amount=txn.amount,
+                        payee=txn.payee,
+                        bank_id=txn.bank_id,
+                        bank_account_id=txn.bank_account_id,
+                        removed=txn.removed,
+                        replaced=txn.replaced,
+                    )
+                )
 
     @contextmanager
-    def _connect(self) -> Generator[sqlite3.Connection]:
+    def _transaction(self) -> Generator[Session]:
+        """Commits at the end, or rolls back on an error."""
         try:
-            config.ensure_config_dir()
-            self._file.touch(mode=0o600)  # SQLite would let others read it
-            with closing(sqlite3.connect(self._file)) as db:
-                migrations.upgrade(db)
-                yield db
-        except sqlite3.Error as e:
-            raise SyncError(f"Could not use {self._file}: {e}") from e
+            with Session(self._engine) as session, session.begin():
+                yield session
+        except SQLAlchemyError as e:
+            reason = e.orig if isinstance(e, DBAPIError) else e  # Without the SQL
+            raise SyncError(f"Could not use {self._file}: {reason}") from e
+
+    @cached_property
+    def _engine(self) -> Engine:
+        config.ensure_config_dir()
+        self._file.touch(mode=0o600)  # SQLite would let others read it
+        engine = create_engine(
+            f"sqlite:///{self._file}",
+            connect_args={"autocommit": False},  # Otherwise migrations are not part of the transaction
+            hide_parameters=True,  # Tracebacks should not show the user's transactions
+            poolclass=NullPool,
+        )
+        with engine.begin() as connection:
+            migrations.upgrade(connection)
+        return engine
