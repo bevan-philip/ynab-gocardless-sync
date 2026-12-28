@@ -1,10 +1,12 @@
 from datetime import date, time, timedelta
 from decimal import Decimal
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from tests.conftest import POST_TRANSACTIONS, YNAB_A, booked
+from ynab_sync.errors import SyncError
 from ynab_sync.gocardless_api.models import TransactionSchema
 from ynab_sync.transactions import read_bank_transactions
 
@@ -66,6 +68,28 @@ def test_future_transactions_are_left_for_a_later_sync():
     tomorrow = (date.today() + timedelta(days=1)).isoformat()
 
     assert convert(booked(tomorrow, "-1.00")) == []
+
+
+# The schema allows any text for these
+@pytest.mark.parametrize("amount", ["", "abc", "1,50", "NaN", "sNaN", "-Infinity", "1e400", "1e999999999", str(2**63)])
+def test_unreadable_amounts_are_reported(amount):
+    with pytest.raises(SyncError, match="amount that could not be read"):
+        convert(booked("2026-01-02", amount))
+
+
+@pytest.mark.parametrize("day", ["soon", "02/01/2026", "2026-02-30", "2026-1-2", "0000-01-01"])
+def test_unreadable_dates_are_reported(day):
+    with pytest.raises(SyncError, match="date that could not be read"):
+        convert(booked(day, "-1.00"))
+
+
+@given(st.text() | st.dates().map(str), st.text() | st.decimals().map(str))
+def test_any_text_is_either_read_or_reported(day, amount):
+    try:
+        result = convert(booked(day, amount))
+    except SyncError:
+        return
+    assert all(abs(Decimal(amount) * 1000 - txn.amount) < 1 for txn in result)
 
 
 def optional(strategy):

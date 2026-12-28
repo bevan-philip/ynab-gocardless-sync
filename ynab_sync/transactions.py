@@ -11,6 +11,7 @@ from .gocardless_api.models import TransactionSchema
 logger = logging.getLogger(__name__)
 
 MAX_PAYEE_LENGTH = 200  # From YNAB's schema; the generated client does not enforce it
+MAX_MILLIUNITS = 2**63 - 1  # Likewise
 
 
 @dataclass(frozen=True, eq=False)  # Two that look the same are still two
@@ -27,7 +28,8 @@ def read_bank_transactions(booked: list[TransactionSchema], currency: str | None
     """Convert an account's booked transactions, leaving out those YNAB cannot take yet.
 
     Raises SyncError if a transaction is not in the given currency, because a
-    YNAB plan has only one and would take the number at face value.
+    YNAB plan has only one and would take the number at face value. Also if its
+    date or amount makes no sense: left out, it would seem to be withdrawn.
     """
     today = date.today()
     result = []
@@ -55,12 +57,21 @@ def read_bank_transactions(booked: list[TransactionSchema], currency: str | None
 def _date(txn: TransactionSchema) -> date | None:
     # Banks may leave out any of these
     value = txn.booking_date or txn.booking_date_time or txn.value_date or txn.value_date_time
-    return date.fromisoformat(value[:10]) if value else None
+    try:
+        return date.fromisoformat(value[:10]) if value else None
+    except ValueError:
+        raise SyncError("has a transaction with a date that could not be read") from None
 
 
 def _milliunits(txn: TransactionSchema) -> int:
     # Not via float: int(float("2.01") * 1000) is 2009
-    return int(Decimal(txn.transaction_amount.amount) * 1000)
+    try:
+        amount = Decimal(txn.transaction_amount.amount) * 1000
+        if abs(amount) <= MAX_MILLIUNITS:
+            return int(amount)
+    except ArithmeticError:  # Not a number, in one way or another
+        pass
+    raise SyncError("has a transaction with an amount that could not be read")
 
 
 def _payee(txn: TransactionSchema, *, outgoing: bool) -> str:

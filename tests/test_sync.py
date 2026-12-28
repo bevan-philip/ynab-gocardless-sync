@@ -272,6 +272,21 @@ def test_closed_account_does_not_stop_the_others(run, write_config, gocardless, 
     assert ynab.amounts(YNAB_B) == {-2000: 1}
 
 
+@pytest.mark.parametrize("unreadable", [booked("soon", "-1.00"), booked(TODAY, "NaN")])
+def test_an_unreadable_transaction_only_stops_its_own_account(run, write_config, gocardless, ynab, unreadable):
+    write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_B})
+    gocardless.accounts = {BANK_A: [booked(TODAY, "-1.00")], BANK_B: [booked(TODAY, "-2.00")]}
+    run("sync")
+
+    gocardless.accounts[BANK_A] = [unreadable]
+    gocardless.accounts[BANK_B].append(booked(TODAY, "-3.00"))
+    result = run("sync")
+
+    assert result.exit_code == 1 and f"{BANK_A}: has a transaction with a" in result.output
+    assert ynab.amounts(YNAB_A) == {-1000: 1}  # Not taken for withdrawn
+    assert ynab.amounts(YNAB_B) == {-2000: 1, -3000: 1}
+
+
 def test_refuses_two_bank_accounts_in_one_ynab_account(run, write_config, gocardless):
     write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_A})
 
