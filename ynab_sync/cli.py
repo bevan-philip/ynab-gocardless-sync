@@ -294,7 +294,3 @@ def sync() -> None:
         click.echo(f"Deleted {result.deleted} transactions that the bank no longer lists.")
     if result.failures:
         raise SyncError("Some accounts were not synced:\n" + "\n".join(result.failures))
-
-
-if __name__ == "__main__":
-    cli()
