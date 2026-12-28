@@ -4,8 +4,17 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from enum import StrEnum
 
 from .transactions import BankTransaction
+
+
+class State(StrEnum):
+    """Where an imported transaction is in its life. It only ever moves down this list."""
+
+    LIVE = "live"  # In YNAB because the bank lists it
+    SUPERSEDED = "superseded"  # Replaced by another import, but still to be deleted from YNAB
+    REMOVED = "removed"  # Kept, so that its import_id is not used again
 
 
 @dataclass(eq=False)
@@ -23,16 +32,30 @@ class ImportedTransaction:
     payee: str
     bank_id: str | None
     bank_account_id: str  # The account that last listed it
-    removed: bool = False  # Kept, so that its import_id is not used again
-    replaced: bool = False  # By another import, so it is to be deleted from YNAB, if not removed yet
+    state: State = State.LIVE
 
     def update(self, txn: BankTransaction, bank_account_id: str) -> None:
         """Take over how the bank describes it now."""
+        self._require(State.LIVE)
         self.date = txn.date
         self.amount = txn.amount
         self.payee = txn.payee
         self.bank_id = txn.bank_id
         self.bank_account_id = bank_account_id
+
+    def supersede(self) -> None:
+        """Record that another import has taken its place in YNAB."""
+        self._require(State.LIVE)
+        self.state = State.SUPERSEDED
+
+    def remove(self) -> None:
+        """Record that it is no longer in YNAB."""
+        self._require(State.LIVE, State.SUPERSEDED)
+        self.state = State.REMOVED
+
+    def _require(self, *states: State) -> None:
+        if self.state not in states:
+            raise ValueError(f"{self.import_id} is {self.state}")
 
 
 @dataclass
@@ -58,7 +81,7 @@ def reconcile(
     the changed ones, which depend on what YNAB allows. The new ones are
     returned, not added.
     """
-    live = [txn for txn in imported if not txn.removed and not txn.replaced]
+    live = [txn for txn in imported if txn.state == State.LIVE]
     unusable = {None} | _repeated_ids(live) | _repeated_ids(booked)
 
     known_by_id = {txn.bank_id: txn for txn in live if txn.bank_id not in unusable}

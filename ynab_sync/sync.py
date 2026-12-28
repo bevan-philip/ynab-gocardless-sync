@@ -12,7 +12,7 @@ import click
 from .config import save_config
 from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
-from .ledger import ImportedTransaction, number, reconcile
+from .ledger import ImportedTransaction, State, number, reconcile
 from .store import TransactionStore
 from .transactions import BankTransaction, read_bank_transactions
 from .ynab import ExistingTransaction, ImportResult, TransactionUpdate, YNABClient
@@ -76,6 +76,12 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
                     ) from e
                 result.failures.append(f"{bank_account_id}: {e.message}")
                 continue
+            if imported is None:
+                if ynab_account_id not in config["account_last_sync"]:
+                    # The bank may not have caught up with the new connection. From
+                    # today on, the lookback would miss most of what it adds later.
+                    continue
+                imported = SyncResult()
             result.added += imported.added
             result.duplicates += imported.duplicates
             result.updated += imported.updated
@@ -114,7 +120,8 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
     bank_account_id: str,
     ynab_account_id: str,
     since: date,
-) -> SyncResult:
+) -> SyncResult | None:
+    """Sync one account. Returns None if the bank listed nothing for it."""
     try:
         account_id = UUID(ynab_account_id)
     except ValueError:
@@ -123,16 +130,15 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
         ) from None
     booked = read_bank_transactions(gocardless.get_booked_transactions(bank_account_id, date_from=since), currency)
     if not booked:
-        return SyncResult()  # Even if there were some before: too much to delete on the strength of nothing
+        return None  # Even if there were some before: too much to delete on the strength of nothing
 
     imported = store.load(ynab_account_id)
     changes = reconcile(imported, booked, bank_account_id, since)
     existing = {}
-    replaced = [txn for txn in imported if txn.replaced and not txn.removed]  # But a failure left it in YNAB
-    if changes.withdrawn or changes.changed or replaced:
+    leftover = [txn for txn in imported if txn.state == State.SUPERSEDED]  # By a sync that then failed
+    if changes.withdrawn or changes.changed or leftover:
         existing = ynab.get_transactions(plan_id, ynab_account_id, since - USER_MOVED)
     updates, splits = _plan_updates(changes.changed, existing, bank_account_id)
-    replaced += [known for known, _ in splits]
     new = changes.new + number([txn for _, txn in splits], imported + changes.new, bank_account_id)
 
     # Each step is only recorded once YNAB has accepted it. If one fails, those
@@ -141,14 +147,14 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
     try:
         created = _create(ynab, plan_id, account_id, new)
         imported += new
-        for known in replaced:
-            known.replaced = True
+        for known, _ in splits:
+            known.supersede()
         if updates:
             ynab.update_transactions(plan_id, [update for _, _, update in updates])
         for known, txn, _ in updates:
             known.update(txn, bank_account_id)
         deleted = _delete(ynab, plan_id, existing, changes.withdrawn)
-        _delete(ynab, plan_id, existing, replaced)
+        _delete(ynab, plan_id, existing, leftover + [known for known, _ in splits])
     finally:
         store.save(ynab_account_id, imported)
 
@@ -240,5 +246,5 @@ def _delete(
         if found:  # Otherwise the user has deleted it
             ynab.delete_transaction(plan_id, found.id)
             deleted += 1
-        txn.removed = True
+        txn.remove()
     return deleted

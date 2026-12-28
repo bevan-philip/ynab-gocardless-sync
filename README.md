@@ -96,7 +96,7 @@ No, you'll have to manually link those transactions in YNAB. This sadly also mea
 Banks limit how often GoCardless can fetch each account, [to as few as four times a day](https://docs.gocardless.com/docs/bank-account-data). If you reach the limit, the error says how long to wait. See also [how your usage is calculated](https://bankaccountdata.zendesk.com/hc/en-gb/articles/11528933493916-Bank-Account-Data-API-Usage-how-is-your-usage-number-calculated).
 
 ### Renewing API access
-Access to your bank expires, after 90 days by default, and `sync` will tell you when it has. Run `add-connection` again, and then `map-accounts`.
+Access to your bank expires, after 90 days by default, and `sync` will tell you when it has. Run `add-connection` again, and then `map-accounts`. In between, `sync` stops with an error, because it does not know the accounts of the new connection yet.
 
 ### Upgrading from a version that duplicated transactions
 Syncing continues from where the old version left off. Duplicates that are already in YNAB have to be deleted by hand.
@@ -128,7 +128,7 @@ The tables of `transactions.db` are defined in `ynab_sync/tables.py`, and [Alemb
 
 ```bash
 uv run alembic upgrade head
-uv run alembic revision --autogenerate --rev-id 0003 -m "describe the change"
+uv run alembic revision --autogenerate --rev-id 0004 -m "describe the change"
 uv run ruff format
 ```
 

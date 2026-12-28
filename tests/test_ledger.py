@@ -6,7 +6,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from ynab_sync.ledger import Changes, reconcile
+from ynab_sync.ledger import Changes, State, reconcile
 from ynab_sync.transactions import BankTransaction
 
 
@@ -88,17 +88,34 @@ def test_a_repeated_bank_id_does_not_hide_a_transaction():
 def test_removed_transactions_keep_their_import_id():
     imported = []
     sync(imported, seen(2))
-    imported[0].removed = True
+    imported[0].remove()
 
     [new] = sync(imported, seen(2)).new
 
     assert new.import_id == "YNAB:-2500:2026-01-02:2"
 
 
+def test_a_transaction_only_moves_forward_through_its_states():
+    [known] = sync([], seen(2)).new
+    assert known.state == State.LIVE
+
+    known.supersede()
+    assert known.state == State.SUPERSEDED
+    for step in (known.supersede, lambda: known.update(seen(3), "bank")):
+        with pytest.raises(ValueError, match="is superseded"):
+            step()
+
+    known.remove()
+    assert known.state == State.REMOVED
+    for step in (known.remove, known.supersede, lambda: known.update(seen(3), "bank")):
+        with pytest.raises(ValueError, match="is removed"):
+            step()
+
+
 def test_replaced_transactions_are_left_out():
     imported = []
     sync(imported, seen(5, bank_id="1"))
-    imported[0].replaced = True
+    imported[0].supersede()
 
     changes = sync(imported, seen(5, bank_id="1"))
 
@@ -160,12 +177,12 @@ def sync_all(imported, booked, **asked):
     for known, txn in changes.changed:
         known.update(txn, "bank")
     for known in changes.withdrawn:
-        known.removed = True
+        known.remove()
     return changes
 
 
 def live(imported):
-    return [t for t in imported if not t.removed]
+    return [t for t in imported if t.state == State.LIVE]
 
 
 @given(st.lists(transactions(ANY_IDS), min_size=1, max_size=5))

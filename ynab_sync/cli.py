@@ -11,8 +11,11 @@ from .config import load_config, save_config
 from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
 from .gocardless_api.models import DetailSchema, StatusEnum
+from .gocardless_api.types import Unset
 from .logging_config import configure_logging
 from .sync import UNMAPPED, sync_transactions
+
+NEVER_COMPLETED = "was never completed"
 
 
 @click.group()
@@ -128,7 +131,10 @@ def add_connection() -> None:
         requisition = client.create_requisition("https://localhost", institution.id)
 
     # Only now is there something to replace the old connection with. The
-    # mappings stay until map-accounts knows which accounts the new one covers.
+    # mappings stay until map-accounts knows which accounts the new one covers,
+    # but sync refuses to use them for it.
+    if config.get("account_mappings") and (old := config["gocardless"].get("requisition_id")):
+        config["gocardless"].setdefault("mapped_requisition_id", old)  # Older versions did not save it
     config["gocardless"]["institution_id"] = institution.id
     config["gocardless"]["requisition_id"] = str(requisition.id)
     save_config(config)
@@ -150,13 +156,40 @@ def _has_live_connection(client: GoCardlessClient, config: dict[str, Any]) -> bo
     if not requisition_id:
         return False
     try:
-        if client.get_requisition(requisition_id).status == StatusEnum.LN:
-            return True
+        problem = _link_problem(client.get_requisition(requisition_id).status)
     except ApiError as e:
         if e.status != HTTPStatus.NOT_FOUND:
             raise  # A passing failure says nothing about the connection
-    click.echo("Your existing bank connection has expired or was never completed. Creating a new one.")
-    return False
+        problem = "no longer exists"
+    if problem:
+        click.echo(f"Your existing bank connection {problem}. Creating a new one.")
+    return not problem
+
+
+def _link_problem(status: StatusEnum | Unset) -> str | None:
+    """Why a bank connection cannot be used, or None if it can."""
+    match status:
+        case StatusEnum.LN:
+            return None
+        case StatusEnum.EX:
+            return "has expired"
+        case StatusEnum.RJ:
+            return "was rejected"
+        case StatusEnum.SU:
+            return "was suspended"
+        case _:  # The steps of linking a bank
+            return NEVER_COMPLETED
+
+
+def _check_mappings_are_current(config: dict[str, Any]) -> None:
+    """Raise SyncError if the accounts were mapped for an earlier connection than the current one."""
+    mapped_for = config["gocardless"].get("mapped_requisition_id")
+    # Older versions did not save it, and then there is no telling
+    if mapped_for and mapped_for != config["gocardless"]["requisition_id"]:
+        raise SyncError(
+            "Your account mappings are for an earlier bank connection. "
+            "Please run 'ynab-sync map-accounts' to map the accounts of the new one."
+        )
 
 
 @cli.command()
@@ -171,10 +204,17 @@ def map_accounts() -> None:
     mappings = {}  # Only the accounts of the current connection
     with _gocardless_client(config) as client:
         requisition = client.get_requisition(requisition_id)
+        problem = _link_problem(requisition.status)
+        if problem == NEVER_COMPLETED:
+            raise SyncError(
+                f"Your bank connection {problem}. Please complete authentication by visiting "
+                f"{requisition.link}, or run 'ynab-sync add-connection' to start again."
+            )
+        if problem:
+            raise SyncError(f"Your bank connection {problem}. Please run 'ynab-sync add-connection' to renew it.")
         if not requisition.accounts:
             raise SyncError(
-                "No bank accounts found. Please complete authentication by visiting "
-                f"{requisition.link}, or run 'ynab-sync add-connection' to start again."
+                "Your bank connection has no accounts. Please run 'ynab-sync add-connection' to start again."
             )
 
         click.echo("\n=== Account Mapping Configuration ===")
@@ -189,6 +229,7 @@ def map_accounts() -> None:
             )
 
     config["account_mappings"] = mappings
+    config["gocardless"]["mapped_requisition_id"] = requisition_id
     save_config(config)
     click.echo("\nAccount mappings saved successfully!")
     click.echo("You can now run 'ynab-sync sync' to sync transactions.")
@@ -242,6 +283,8 @@ def sync() -> None:
         raise SyncError("No bank connection found. Please run 'ynab-sync add-connection' first.")
     if not config.get("account_mappings"):
         raise SyncError("No account mappings found. Please run 'ynab-sync map-accounts' first.")
+
+    _check_mappings_are_current(config)
 
     result = sync_transactions(config)
     click.echo(f"Added {result.added} transactions to YNAB ({result.duplicates} were already there).")
