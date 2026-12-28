@@ -48,7 +48,7 @@ def read_bank_transactions(booked: list[TransactionSchema], currency: str | None
                 date=booked_on,
                 amount=amount,
                 payee=_payee(txn, outgoing=amount < 0),
-                bank_id=txn.transaction_id or None,
+                bank_id=_encodable(txn.transaction_id or "") or None,
             )
         )
     return result
@@ -82,4 +82,9 @@ def _payee(txn: TransactionSchema, *, outgoing: bool) -> str:
         or " ".join(txn.remittance_information_unstructured_array or [])
         or "Unknown"
     )
-    return payee[:MAX_PAYEE_LENGTH]
+    return _encodable(payee)[:MAX_PAYEE_LENGTH]
+
+
+def _encodable(text: str) -> str:
+    # JSON can hold half an emoji, if a bank cuts a text short. Neither YNAB nor the database can.
+    return text.encode(errors="replace").decode()

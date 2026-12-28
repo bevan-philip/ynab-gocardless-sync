@@ -51,7 +51,8 @@ GOCARDLESS = {
 def reply(status, name, body):
     """A GoCardless response, checked against the schema so that the fake cannot drift from the API."""
     GOCARDLESS[name].validate(body)
-    return httpx2.Response(status, json=body)
+    # Not json=body, which cannot send everything that JSON allows
+    return httpx2.Response(status, content=json.dumps(body))
 
 
 def gocardless_error(status, summary, detail, **fields):

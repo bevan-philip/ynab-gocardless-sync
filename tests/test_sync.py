@@ -272,6 +272,15 @@ def test_closed_account_does_not_stop_the_others(run, write_config, gocardless, 
     assert ynab.amounts(YNAB_B) == {-2000: 1}
 
 
+def test_half_an_emoji_does_not_stop_the_sync(run, write_config, gocardless, ynab):
+    write_config()
+    gocardless.accounts[BANK_A] = [booked(TODAY, "-5.00", creditorName="Cafe \ud83c", transactionId="1\ud83c")]
+
+    assert "Added 1" in run("sync").output
+    assert "Added 0" in run("sync").output
+    assert [r["payee_name"] for r in ynab.rows] == ["Cafe ?"]
+
+
 @pytest.mark.parametrize("unreadable", [booked("soon", "-1.00"), booked(TODAY, "NaN")])
 def test_an_unreadable_transaction_only_stops_its_own_account(run, write_config, gocardless, ynab, unreadable):
     write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_B})

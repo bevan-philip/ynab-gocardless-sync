@@ -99,7 +99,9 @@ def optional(strategy):
 TODAY = date.today()  # Later ones would be left out
 DATES = st.dates(max_value=TODAY).map(date.isoformat)
 DATE_TIMES = st.builds("{}T{}Z".format, DATES, st.times().map(time.isoformat))
-NAMES = st.text() | st.text(min_size=195, max_size=205)  # Around what YNAB takes
+HALVES = st.characters(categories=["Cs"])  # Of characters, which JSON allows
+TEXT = st.text() | st.text(HALVES, min_size=1)
+NAMES = TEXT | st.text(min_size=195, max_size=205)  # Around what YNAB takes
 BOOKED = st.builds(
     booked,
     optional(DATES),
@@ -110,8 +112,8 @@ BOOKED = st.builds(
     creditorName=optional(NAMES),
     debtorName=optional(NAMES),
     remittanceInformationUnstructured=optional(NAMES),
-    remittanceInformationUnstructuredArray=optional(st.lists(st.text())),
-    transactionId=optional(st.text()),
+    remittanceInformationUnstructuredArray=optional(st.lists(TEXT)),
+    transactionId=optional(TEXT),
 )
 
 
@@ -128,6 +130,7 @@ def test_whatever_the_bank_sends_becomes_what_ynab_accepts(sent):
         new = {"account_id": YNAB_A, "date": txn.date.isoformat(), "amount": txn.amount, "payee_name": txn.payee}
         POST_TRANSACTIONS.validate({"transactions": [new]})
         assert txn.payee
+        assert f"{txn.payee}{txn.bank_id}".encode()
 
 
 @given(st.lists(BOOKED, max_size=5))
