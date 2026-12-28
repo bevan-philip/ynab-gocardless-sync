@@ -7,12 +7,12 @@ pub struct Bank {
 }
 
 /// A bank that GoCardless can connect to.
-@derive(std.Json, Eq, Show)
+@derive(Eq, Show)
 pub struct Institution {
     pub id: str
     pub name: str
-    pub bic: str = ""
-    @std.Json(rename: "transaction_total_days") pub history_days: str = ""
+    /// How far back its transactions go, or empty if that is not known.
+    pub history_days: str = ""
 }
 
 /// The user's permission to read their accounts at one bank.
@@ -42,28 +42,6 @@ pub struct BankAccount {
     pub balance: str = ""
 }
 
-/// A booked transaction, with the parts of it that this app reads. Banks may leave out nearly all.
-@derive(std.Json, Eq, Show)
-@std.Json(rename_all: "camelCase")
-pub struct Booked {
-    pub transaction_id: Option<str>
-    pub booking_date: Option<str>
-    pub booking_date_time: Option<str>
-    pub value_date: Option<str>
-    pub value_date_time: Option<str>
-    pub transaction_amount: Money
-    pub creditor_name: Option<str>
-    pub debtor_name: Option<str>
-    pub remittance_information_unstructured: Option<str>
-    pub remittance_information_unstructured_array: Option<Vec<str>>
-}
-
-@derive(std.Json, Eq, Show)
-pub struct Money {
-    pub amount: str
-    pub currency: str
-}
-
 pub fn Bank.sign_in(credentials: BankCredentials) -> Bank needs { Api } fails { SyncError } {
     fail SyncError.new("Not implemented yet")
 }
@@ -87,6 +65,6 @@ pub fn Bank.describe(b: Bank, account_id: str) -> BankAccount needs { Api } fail
 }
 
 /// An account's booked transactions, from a date onwards.
-pub fn Bank.booked(b: Bank, account_id: str, since: std.time.Date) -> Vec<Booked> needs { Api } fails { SyncError } {
+pub fn Bank.booked(b: Bank, account_id: str, since: std.time.Date) -> Vec<gocardless.TransactionSchema> needs { Api } fails { SyncError } {
     fail SyncError.new("Not implemented yet")
 }

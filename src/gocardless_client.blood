@@ -1,0 +1,170 @@
+/// The parts of the GoCardless API that this app uses.
+///
+/// Written by `blood run src/generate_clients.blood` from `schema/gocardless-openapi.json`. Do not edit.
+namespace ynab_sync.gocardless
+
+/// Obtain JWT pair
+pub fn new_token(token: str, body: JWTObtainPairRequest) -> SpectacularJWTObtain needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<SpectacularJWTObtain>(ynab_sync.ApiRequest { service: .GoCardless, verb: .Post, path: "/token/new/", token: token.clone(), body: std.json.encode(body) })?
+}
+
+/// List all available institutions
+pub fn institutions(token: str, country: str) -> Vec<Integration> needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<Vec<Integration>>(ynab_sync.ApiRequest { service: .GoCardless, verb: .Get, path: "/institutions/?country=${ynab_sync.url_part(country)}", token: token.clone() })?
+}
+
+/// Create a new requisition
+pub fn create_requisition(token: str, body: RequisitionRequest) -> SpectacularRequisition needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<SpectacularRequisition>(ynab_sync.ApiRequest { service: .GoCardless, verb: .Post, path: "/requisitions/", token: token.clone(), body: std.json.encode(body) })?
+}
+
+/// Retrieve a requisition by ID
+pub fn requisition(token: str, id: str) -> Requisition needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<Requisition>(ynab_sync.ApiRequest { service: .GoCardless, verb: .Get, path: "/requisitions/${ynab_sync.url_part(id)}/", token: token.clone() })?
+}
+
+/// Access account metadata. Information about the account record, such as the processing status and IBAN. Account status is recalculated based on the error count in the latest req.
+pub fn account(token: str, id: str) -> Account needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<Account>(ynab_sync.ApiRequest { service: .GoCardless, verb: .Get, path: "/accounts/${ynab_sync.url_part(id)}/", token: token.clone() })?
+}
+
+/// Access account details. Account details will be returned in Berlin Group PSD2 format.
+pub fn account_details(token: str, id: str) -> AccountDetail needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<AccountDetail>(ynab_sync.ApiRequest { service: .GoCardless, verb: .Get, path: "/accounts/${ynab_sync.url_part(id)}/details/", token: token.clone() })?
+}
+
+/// Access account balances. Balances will be returned in Berlin Group PSD2 format.
+pub fn account_balances(token: str, id: str) -> AccountBalance needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<AccountBalance>(ynab_sync.ApiRequest { service: .GoCardless, verb: .Get, path: "/accounts/${ynab_sync.url_part(id)}/balances/", token: token.clone() })?
+}
+
+/// Access account transactions. Transactions will be returned in Berlin Group PSD2 format.
+pub fn account_transactions(token: str, id: str, date_from: std.time.Date) -> AccountTransactions needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<AccountTransactions>(ynab_sync.ApiRequest { service: .GoCardless, verb: .Get, path: "/accounts/${ynab_sync.url_part(id)}/transactions/?date_from=$date_from", token: token.clone() })?
+}
+
+/// Obtain JWT pair.
+@derive(std.Json, Eq)
+pub struct JWTObtainPairRequest {
+    /// Secret id from /user-secrets/
+    pub secret_id: str
+    /// Secret key from /user-secrets/
+    pub secret_key: str
+}
+
+/// Obtain new JWT pair.
+@derive(std.Json, Eq)
+pub struct SpectacularJWTObtain {
+    /// Your access token
+    pub access: str
+}
+
+/// Represents an Integration.
+@derive(std.Json, Eq)
+pub struct Integration {
+    pub id: str
+    pub name: str
+    pub transaction_total_days: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct RequisitionRequest {
+    /// redirect URL to your application after end-user authorization with ASPSP
+    pub redirect: str
+    /// an Institution ID for this Requisition
+    pub institution_id: str
+}
+
+/// Create requisition.
+@derive(std.Json, Eq)
+pub struct SpectacularRequisition {
+    pub id: str
+    /// status of this requisition
+    pub status: str
+    /// link to initiate authorization with Institution
+    pub link: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct Requisition {
+    pub id: str
+    /// status of this requisition
+    pub status: str
+    /// link to initiate authorization with Institution
+    pub link: Option<str>
+    /// array of account IDs retrieved within a scope of this requisition
+    pub accounts: Option<Vec<str>>
+}
+
+@derive(std.Json, Eq)
+pub struct Account {
+    /// The name of account.
+    pub name: Option<str>
+    /// The name of the account owner.
+    pub owner_name: Option<str>
+    /// The Account IBAN
+    pub iban: Option<str>
+    /// The Account BBAN
+    pub bban: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct DetailSchema {
+    @std.Json(rename: "displayName") pub display_name: Option<str>
+    pub name: Option<str>
+    @std.Json(rename: "ownerName") pub owner_name: Option<str>
+    /// SortCodeAccountNumber returned by some UK banks (6 digit Sort Code and 8 digit Account Number)
+    pub scan: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct AccountDetail {
+    pub account: DetailSchema
+}
+
+@derive(std.Json, Eq)
+pub struct BalanceAmountSchema {
+    pub amount: str
+    pub currency: str
+}
+
+@derive(std.Json, Eq)
+pub struct BalanceSchema {
+    @std.Json(rename: "balanceAmount") pub balance_amount: BalanceAmountSchema
+    @std.Json(rename: "referenceDate") pub reference_date: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct AccountBalance {
+    pub balances: Option<Vec<BalanceSchema>>
+}
+
+@derive(std.Json, Eq)
+pub struct TransactionAmountSchema {
+    pub amount: str
+    pub currency: str
+}
+
+@derive(std.Json, Eq)
+pub struct TransactionSchema {
+    @std.Json(rename: "transactionId") pub transaction_id: Option<str>
+    @std.Json(rename: "bookingDate") pub booking_date: Option<str>
+    @std.Json(rename: "bookingDateTime") pub booking_date_time: Option<str>
+    @std.Json(rename: "valueDate") pub value_date: Option<str>
+    @std.Json(rename: "valueDateTime") pub value_date_time: Option<str>
+    @std.Json(rename: "transactionAmount") pub transaction_amount: TransactionAmountSchema
+    @std.Json(rename: "creditorName") pub creditor_name: Option<str>
+    @std.Json(rename: "debtorName") pub debtor_name: Option<str>
+    @std.Json(rename: "remittanceInformationUnstructured") pub remittance_information_unstructured: Option<str>
+    @std.Json(rename: "remittanceInformationUnstructuredArray") pub remittance_information_unstructured_array: Option<Vec<str>>
+}
+
+@derive(std.Json, Eq)
+pub struct BankTransaction {
+    pub booked: Vec<TransactionSchema>
+}
+
+@derive(std.Json, Eq)
+pub struct AccountTransactions {
+    pub transactions: BankTransaction
+}

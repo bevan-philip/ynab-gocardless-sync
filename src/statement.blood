@@ -18,6 +18,6 @@ pub struct BankTransaction {
 /// Fails if one is not in the plan's currency, because a YNAB plan has only one and would take
 /// the number at face value. Also if its date or amount makes no sense: left out, it would seem
 /// to be withdrawn.
-pub fn read_statement(booked: Vec<Booked>, currency: Option<str>, today: std.time.Date) -> Vec<BankTransaction> fails { SyncError } {
+pub fn read_statement(booked: Vec<gocardless.TransactionSchema>, currency: Option<str>, today: std.time.Date) -> Vec<BankTransaction> fails { SyncError } {
     fail SyncError.new("Not implemented yet")
 }

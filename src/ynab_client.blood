@@ -1,0 +1,177 @@
+/// The parts of the Ynab API that this app uses.
+///
+/// Written by `blood run src/generate_clients.blood` from `schema/ynab-openapi.json`. Do not edit.
+namespace ynab_sync.ynab
+
+/// Returns plans list with summary information
+pub fn plans(token: str) -> PlanSummaryResponse needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<PlanSummaryResponse>(ynab_sync.ApiRequest { service: .Ynab, verb: .Get, path: "/plans", token: token.clone() })?
+}
+
+/// Returns all accounts
+pub fn accounts(token: str, plan_id: str) -> AccountsResponse needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<AccountsResponse>(ynab_sync.ApiRequest { service: .Ynab, verb: .Get, path: "/plans/${ynab_sync.url_part(plan_id)}/accounts", token: token.clone() })?
+}
+
+/// Returns settings for a plan
+pub fn plan_settings(token: str, plan_id: str) -> PlanSettingsResponse needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<PlanSettingsResponse>(ynab_sync.ApiRequest { service: .Ynab, verb: .Get, path: "/plans/${ynab_sync.url_part(plan_id)}/settings", token: token.clone() })?
+}
+
+/// Returns all transactions for a specified account, excluding any pending transactions
+pub fn account_transactions(token: str, plan_id: str, account_id: str, since_date: std.time.Date) -> TransactionsResponse needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<TransactionsResponse>(ynab_sync.ApiRequest { service: .Ynab, verb: .Get, path: "/plans/${ynab_sync.url_part(plan_id)}/accounts/${ynab_sync.url_part(account_id)}/transactions?since_date=$since_date", token: token.clone() })?
+}
+
+/// Creates a single transaction or multiple transactions. If you provide a body containing a `transaction` object, a single transaction will be created and if you provide a body containing a `transactions` array, multiple transactions will be created. Scheduled transactions (transactions with a future date) cannot be created on this endpoint.
+pub fn create_transactions(token: str, plan_id: str, body: PostTransactionsWrapper) -> SaveTransactionsResponse needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    ynab_sync.call<SaveTransactionsResponse>(ynab_sync.ApiRequest { service: .Ynab, verb: .Post, path: "/plans/${ynab_sync.url_part(plan_id)}/transactions", token: token.clone(), body: std.json.encode(body) })?
+}
+
+/// Updates multiple transactions, by `id` or `import_id`.
+pub fn update_transactions(token: str, plan_id: str, body: PatchTransactionsWrapper) needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    let _ = ynab_sync.call<std.json.Value>(ynab_sync.ApiRequest { service: .Ynab, verb: .Patch, path: "/plans/${ynab_sync.url_part(plan_id)}/transactions", token: token.clone(), body: std.json.encode(body) })?
+}
+
+/// Deletes a transaction
+pub fn delete_transaction(token: str, plan_id: str, transaction_id: str) needs { ynab_sync.Api } fails { ynab_sync.SyncError } {
+    let _ = ynab_sync.call<std.json.Value>(ynab_sync.ApiRequest { service: .Ynab, verb: .Delete, path: "/plans/${ynab_sync.url_part(plan_id)}/transactions/${ynab_sync.url_part(transaction_id)}", token: token.clone() })?
+}
+
+@derive(std.Json, Eq)
+pub struct PlanSummary {
+    pub id: str
+    pub name: str
+}
+
+@derive(std.Json, Eq)
+pub struct PlanSummaryResponseData {
+    pub plans: Vec<PlanSummary>
+}
+
+@derive(std.Json, Eq)
+pub struct PlanSummaryResponse {
+    pub data: PlanSummaryResponseData
+}
+
+@derive(std.Json, Eq)
+pub struct Account {
+    pub id: str
+    pub name: str
+    /// Whether this account is closed or not
+    pub closed: bool
+    /// Whether or not the account has been deleted. Deleted accounts will only be included in delta requests.
+    pub deleted: bool
+}
+
+@derive(std.Json, Eq)
+pub struct AccountsResponseData {
+    pub accounts: Vec<Account>
+}
+
+@derive(std.Json, Eq)
+pub struct AccountsResponse {
+    pub data: AccountsResponseData
+}
+
+/// The currency format setting for the plan. In some cases the format will not be available and will be specified as null.
+@derive(std.Json, Eq)
+pub struct CurrencyFormat {
+    pub iso_code: str
+}
+
+@derive(std.Json, Eq)
+pub struct PlanSettings {
+    pub currency_format: Option<CurrencyFormat>
+}
+
+@derive(std.Json, Eq)
+pub struct PlanSettingsResponseData {
+    pub settings: PlanSettings
+}
+
+@derive(std.Json, Eq)
+pub struct PlanSettingsResponse {
+    pub data: PlanSettingsResponseData
+}
+
+@derive(std.Json, Eq)
+pub struct SubTransaction {
+    /// Whether or not the subtransaction has been deleted. Deleted subtransactions will only be included in delta requests.
+    pub deleted: bool
+    /// If a transfer, the account_id which the subtransaction transfers to
+    pub transfer_account_id: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct TransactionDetail {
+    pub id: str
+    /// If the transaction was imported, this field is a unique (by account) import identifier. If this transaction was imported through File Based Import or Direct Import and not through the API, the import_id will have the format: 'YNAB:[milliunit_amount]:[iso_date]:[occurrence]'. For example, a transaction dated 2015-12-30 in the amount of -$294.23 USD would have an import_id of 'YNAB:-294230:2015-12-30:1'. If a second transaction on the same account was imported and had the same date and same amount, its import_id would be 'YNAB:-294230:2015-12-30:2'.
+    pub import_id: Option<str>
+    /// Whether or not the transaction is approved
+    pub approved: bool
+    pub cleared: str
+    /// Whether or not the transaction has been deleted. Deleted transactions will only be included in delta requests.
+    pub deleted: bool
+    /// If a transfer transaction, the account to which it transfers
+    pub transfer_account_id: Option<str>
+    /// If a split transaction, the subtransactions.
+    pub subtransactions: Vec<SubTransaction>
+}
+
+@derive(std.Json, Eq)
+pub struct TransactionsResponseData {
+    pub transactions: Vec<TransactionDetail>
+}
+
+@derive(std.Json, Eq)
+pub struct TransactionsResponse {
+    pub data: TransactionsResponseData
+}
+
+@derive(std.Json, Eq)
+pub struct NewTransaction {
+    pub account_id: str
+    /// The transaction date in ISO format (e.g. 2016-12-01). Future dates (scheduled transactions) are not permitted. Split transaction dates cannot be changed and if a different date is supplied it will be ignored.
+    pub date: str
+    /// The transaction amount in milliunits format. Split transaction amounts cannot be changed and if a different amount is supplied it will be ignored.
+    pub amount: i64
+    /// The payee name. If a `payee_name` value is provided and `payee_id` has a null value, the `payee_name` value will be used to resolve the payee by either (1) a matching payee rename rule (only if `import_id` is also specified) or (2) a payee with the same name or (3) creation of a new payee.
+    pub payee_name: str
+    pub cleared: str
+    /// If specified, a new transaction will be assigned this `import_id` and considered "imported". We will also attempt to match this imported transaction to an existing "user-entered" transaction on the same account, with the same amount, and with a date +/-10 days from the imported transaction date.
+    pub import_id: str
+}
+
+@derive(std.Json, Eq)
+pub struct PostTransactionsWrapper {
+    pub transactions: Vec<NewTransaction>
+}
+
+@derive(std.Json, Eq)
+pub struct SaveTransactionsResponseData {
+    /// The transaction ids that were saved
+    pub transaction_ids: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct SaveTransactionsResponse {
+    pub data: SaveTransactionsResponseData
+}
+
+@derive(std.Json, Eq)
+pub struct SaveTransactionWithIdOrImportId {
+    /// If specified, this id will be used to lookup a transaction by its `id` for the purpose of updating the transaction itself. If not specified, an `import_id` should be supplied.
+    pub id: str
+    /// The transaction date in ISO format (e.g. 2016-12-01). Future dates (scheduled transactions) are not permitted. Split transaction dates cannot be changed and if a different date is supplied it will be ignored.
+    @std.Json(omit_empty: true) pub date: Option<str>
+    /// The transaction amount in milliunits format. Split transaction amounts cannot be changed and if a different amount is supplied it will be ignored.
+    @std.Json(omit_empty: true) pub amount: Option<i64>
+    /// Whether or not the transaction is approved. If not supplied, transaction will be unapproved by default.
+    pub approved: bool
+}
+
+@derive(std.Json, Eq)
+pub struct PatchTransactionsWrapper {
+    pub transactions: Vec<SaveTransactionWithIdOrImportId>
+}

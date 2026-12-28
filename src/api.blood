@@ -48,6 +48,13 @@ pub fn call<T: std.Json>(request: ApiRequest) -> T needs { Api } fails { SyncErr
     fail SyncError.new("Not implemented yet")
 }
 
+/// Escapes text for use in a path or a query.
+pub fn url_part(text: str) -> str {
+    let escaped = ""
+    std.url.encode_component(mut escaped, text)
+    escaped
+}
+
 /// Sends requests over the network.
 pub layer Api.Live: Api needs { http.Client } {
     fn send(request: ApiRequest) -> ApiAnswer fails { SyncError } {
