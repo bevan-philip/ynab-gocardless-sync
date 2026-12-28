@@ -77,6 +77,10 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
                 result.failures.append(f"{bank_account_id}: {e.message}")
                 continue
             if imported is None:
+                if ynab_account_id not in config["account_last_sync"]:
+                    # The bank may not have caught up with the new connection. From
+                    # today on, the lookback would miss most of what it adds later.
+                    continue
                 imported = SyncResult()
             result.added += imported.added
             result.duplicates += imported.duplicates

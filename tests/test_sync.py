@@ -213,6 +213,29 @@ def test_transactions_the_bank_adds_late_are_imported(run, write_config, gocardl
     assert ynab.amounts() == {-5000: 1}
 
 
+def test_starts_again_from_the_start_date_until_the_bank_lists_something(
+    run, write_config, read_config, gocardless, ynab
+):
+    write_config(sync_start_date=days_ago(60))
+    gocardless.accounts[BANK_A] = []
+    assert run("sync").exit_code == 0
+    assert not read_config().get("account_last_sync")
+
+    gocardless.accounts[BANK_A] = [booked(days_ago(30), "-9.00")]
+    run("sync")
+    assert ynab.amounts() == {-9000: 1}
+    assert read_config()["account_last_sync"] == {YNAB_A: TODAY}
+
+
+def test_an_empty_list_later_on_still_counts_as_synced(run, write_config, read_config, gocardless):
+    write_config(sync_start_date=days_ago(60), account_last_sync={YNAB_A: days_ago(20)})
+    gocardless.accounts[BANK_A] = []
+
+    run("sync")
+
+    assert read_config()["account_last_sync"] == {YNAB_A: TODAY}
+
+
 def test_never_fetches_from_before_the_start_date(run, write_config, gocardless):
     write_config(sync_start_date=days_ago(3), account_last_sync={YNAB_A: days_ago(1)})
     gocardless.accounts[BANK_A] = []
