@@ -13,8 +13,21 @@ from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, precondition, rule
 
-from tests.conftest import BANK_A, BANK_NEW, YNAB_A, YNAB_B, FakeGoCardless, FakeYNAB, booked, keep_files_in, route_http
+from tests.conftest import (
+    BANK_A,
+    BANK_NEW,
+    REQUISITION,
+    YNAB_A,
+    YNAB_B,
+    FakeGoCardless,
+    FakeYNAB,
+    booked,
+    keep_files_in,
+    route_http,
+)
 from ynab_sync import sync, transactions
+from ynab_sync.config import Config, GoCardlessConfig, YNABConfig
+from ynab_sync.store import TransactionStore
 
 # Few enough that transactions often look the same, and all within the lookback, even some days later
 DAYS_AGO = st.integers(0, 9)
@@ -63,13 +76,14 @@ class SyncMachine(RuleBasedStateMachine):
 
         keep_files_in(self.monkeypatch, Path(self.directory.name))
         route_http(self.monkeypatch, self.gocardless, self.unreliable_ynab)
-        self.config = {
-            "sync_start_date": self.day(30),
-            "ynab": {"api_key": "ynab-key", "budget_id": "plan-1"},
-            "gocardless": {"secret_id": "id", "secret_key": "key"},
-            "account_mappings": {BANK_A: YNAB_A},
-            "account_last_sync": {},
-        }
+        self.config = Config(
+            sync_start_date=self.today - timedelta(days=30),
+            ynab=YNABConfig(api_key="ynab-key", budget_id="plan-1"),
+            gocardless=GoCardlessConfig(
+                secret_id="id", secret_key="key", requisition_id=REQUISITION, mapped_requisition_id=REQUISITION
+            ),
+            account_mappings={BANK_A: YNAB_A},
+        )
 
     @override
     def teardown(self):
@@ -188,7 +202,7 @@ class SyncMachine(RuleBasedStateMachine):
         """Get a new account id for the same bank account."""
         self.sync()
         self.bank_account = BANK_NEW if self.bank_account == BANK_A else BANK_A
-        self.config["account_mappings"] = {self.bank_account: YNAB_A}
+        self.config.account_mappings = {self.bank_account: YNAB_A}
         self.sync()
 
     def run_sync(self):
@@ -220,9 +234,9 @@ class SyncMachine(RuleBasedStateMachine):
 
     def asked_for(self):
         """Get what the bank lists of the days that the next sync asks for."""
-        last = self.config["account_last_sync"].get(YNAB_A)
-        since = (date.fromisoformat(last) - timedelta(days=14)).isoformat() if last else ""
-        return [p for p in self.listed if p.date >= max(since, str(self.config["sync_start_date"]))]
+        last = TransactionStore().last_sync(YNAB_A, self.config.sync_start_date)
+        since = (last - timedelta(days=14)).isoformat() if last else ""
+        return [p for p in self.listed if p.date >= max(since, str(self.config.sync_start_date))]
 
     def in_ynab(self):
         return [p for p in self.known if self.row(p)]
@@ -284,7 +298,7 @@ def test_a_failed_sync_is_made_up_for(machine):
 
 def test_a_failed_replacement_is_finished_on_the_first_day_asked_for(machine):
     """What the bank no longer lists on that day is not deleted, but this has to be."""
-    machine.config["sync_start_date"] = machine.day(3)
+    machine.config.sync_start_date = machine.today - timedelta(days=3)
     machine.book(3, -5000, 0)
     machine.sync()
 

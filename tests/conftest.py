@@ -7,12 +7,14 @@ published schemas.
 
 import json
 import ssl
+import tomllib
 from collections import Counter
+from datetime import date
 from pathlib import Path
 
 import httpx2
 import pytest
-import yaml
+import tomlkit
 from click.testing import CliRunner
 from jsonschema import Draft202012Validator, FormatChecker
 
@@ -279,7 +281,7 @@ def route_http(monkeypatch, gocardless, ynab):
 def keep_files_in(monkeypatch, directory):
     """Keep the real ~/.ynab_sync out of reach."""
     monkeypatch.setattr(config, "CONFIG_DIR", directory / ".ynab_sync")
-    monkeypatch.setattr(config, "CONFIG_FILE", directory / ".ynab_sync" / "config.yaml")
+    monkeypatch.setattr(config, "CONFIG_FILE", directory / ".ynab_sync" / "config.toml")
 
 
 @pytest.fixture(autouse=True)
@@ -293,6 +295,10 @@ def config_file(monkeypatch, tmp_path):
     return config.CONFIG_FILE
 
 
+def without_none(content):
+    return {k: without_none(v) if isinstance(v, dict) else v for k, v in content.items() if v is not None}
+
+
 @pytest.fixture
 def write_config(config_file):
     """Write a configured, linked and mapped config, with overrides."""
@@ -300,26 +306,27 @@ def write_config(config_file):
     def write(**overrides):
         gocardless_overrides = overrides.pop("gocardless", {})
         content = {
-            "sync_start_date": "2026-01-01",
+            "sync_start_date": date(2026, 1, 1),
             "ynab": {"api_key": "ynab-key", "budget_id": "plan-1"},
             "gocardless": {
                 "secret_id": "id",
                 "secret_key": "key",
                 "requisition_id": REQUISITION,
+                "mapped_requisition_id": REQUISITION,
                 **gocardless_overrides,
             },
             "account_mappings": {BANK_A: YNAB_A},
             **overrides,
         }
         config_file.parent.mkdir(exist_ok=True)
-        config_file.write_text(yaml.safe_dump({k: v for k, v in content.items() if v is not None}))
+        config_file.write_text(tomlkit.dumps(without_none(content)))
 
     return write
 
 
 @pytest.fixture
 def read_config(config_file):
-    return lambda: yaml.safe_load(config_file.read_text())
+    return lambda: tomllib.loads(config_file.read_text())
 
 
 @pytest.fixture

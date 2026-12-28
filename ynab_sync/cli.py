@@ -2,12 +2,11 @@ import logging
 from collections.abc import Callable, Collection, Iterator
 from datetime import date
 from http import HTTPStatus
-from typing import Any
 from uuid import UUID
 
 import click
 
-from .config import load_config, save_config
+from .config import Config, load_config, save_config
 from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
 from .gocardless_api.models import DetailSchema, StatusEnum
@@ -61,28 +60,25 @@ def list_institutions(country: str, name: str | None) -> None:
 def configure() -> None:
     """Configure API keys and settings."""
     config = load_config()
-    ynab, gocardless = config["ynab"], config["gocardless"]
+    ynab, gocardless = config.ynab, config.gocardless
 
     click.echo("\n=== YNAB Configuration ===")
-    ynab["api_key"] = _prompt_secret("YNAB API Key", ynab.get("api_key"))
-    ynab["budget_id"] = click.prompt(
+    ynab.api_key = _prompt_secret("YNAB API Key", ynab.api_key)
+    ynab.budget_id = click.prompt(
         "YNAB Budget ID (the first ID in the URL when viewing your budget)",
-        default=ynab.get("budget_id") or None,
+        default=ynab.budget_id or None,
     )
 
     click.echo("\n=== GoCardless Configuration ===")
-    gocardless["secret_id"] = _prompt_secret("GoCardless Secret ID", gocardless.get("secret_id"))
-    gocardless["secret_key"] = _prompt_secret("GoCardless Secret Key", gocardless.get("secret_key"))
+    gocardless.secret_id = _prompt_secret("GoCardless Secret ID", gocardless.secret_id)
+    gocardless.secret_key = _prompt_secret("GoCardless Secret Key", gocardless.secret_key)
 
     click.echo("\n=== Sync Configuration ===")
-    start_date = click.prompt(
+    config.sync_start_date = click.prompt(
         "Import transactions from (YYYY-MM-DD)",
-        default=config["sync_start_date"],
+        default=config.sync_start_date.isoformat(),
         value_proc=_parse_date,
     )
-    if start_date != config["sync_start_date"]:
-        config["sync_start_date"] = start_date
-        config["account_last_sync"] = {}  # Start again from the new date
 
     save_config(config)
     click.echo("\nConfiguration saved successfully!")
@@ -95,9 +91,9 @@ def _prompt_secret(label: str, current: str | None) -> str:
     return click.prompt(label, default=current or None, hide_input=True, show_default=False)
 
 
-def _parse_date(value: str) -> str:
+def _parse_date(value: str) -> date:
     try:
-        return date.fromisoformat(value).isoformat()
+        return date.fromisoformat(value)
     except ValueError:
         raise click.BadParameter(f"{value!r} is not a date like 2023-01-01") from None
 
@@ -133,26 +129,20 @@ def add_connection() -> None:
     # Only now is there something to replace the old connection with. The
     # mappings stay until map-accounts knows which accounts the new one covers,
     # but sync refuses to use them for it.
-    if config.get("account_mappings") and (old := config["gocardless"].get("requisition_id")):
-        config["gocardless"].setdefault("mapped_requisition_id", old)  # Older versions did not save it
-    config["gocardless"]["institution_id"] = institution.id
-    config["gocardless"]["requisition_id"] = str(requisition.id)
+    config.gocardless.institution_id = institution.id
+    config.gocardless.requisition_id = str(requisition.id)
     save_config(config)
 
     click.echo(f"\nPlease complete authentication by visiting: {requisition.link}")
     click.echo("After authentication, run 'ynab-sync map-accounts' to map your accounts.")
 
 
-def _gocardless_client(config: dict[str, Any]) -> GoCardlessClient:
-    secret_id = config["gocardless"].get("secret_id")
-    secret_key = config["gocardless"].get("secret_key")
-    if not secret_id or not secret_key:
-        raise SyncError("GoCardless credentials not found. Please run 'ynab-sync configure' first.")
-    return GoCardlessClient(secret_id, secret_key)
+def _gocardless_client(config: Config) -> GoCardlessClient:
+    return GoCardlessClient(*config.gocardless.credentials())
 
 
-def _has_live_connection(client: GoCardlessClient, config: dict[str, Any]) -> bool:
-    requisition_id = config["gocardless"].get("requisition_id")
+def _has_live_connection(client: GoCardlessClient, config: Config) -> bool:
+    requisition_id = config.gocardless.requisition_id
     if not requisition_id:
         return False
     try:
@@ -181,26 +171,13 @@ def _link_problem(status: StatusEnum | Unset) -> str | None:
             return NEVER_COMPLETED
 
 
-def _check_mappings_are_current(config: dict[str, Any]) -> None:
-    """Raise SyncError if the accounts were mapped for an earlier connection than the current one."""
-    mapped_for = config["gocardless"].get("mapped_requisition_id")
-    # Older versions did not save it, and then there is no telling
-    if mapped_for and mapped_for != config["gocardless"]["requisition_id"]:
-        raise SyncError(
-            "Your account mappings are for an earlier bank connection. "
-            "Please run 'ynab-sync map-accounts' to map the accounts of the new one."
-        )
-
-
 @cli.command()
 def map_accounts() -> None:
     """Configure mappings between bank accounts and YNAB accounts."""
     config = load_config()
-    requisition_id = config["gocardless"].get("requisition_id")
-    if not requisition_id:
-        raise SyncError("No bank connection found. Please run 'ynab-sync add-connection' first.")
+    requisition_id = config.gocardless.connection()
 
-    old_mappings = config.get("account_mappings") or {}
+    old_mappings = config.account_mappings
     mappings = {}  # Only the accounts of the current connection
     with _gocardless_client(config) as client:
         requisition = client.get_requisition(requisition_id)
@@ -228,8 +205,8 @@ def map_accounts() -> None:
                 value_proc=lambda value: _parse_mapping(value, taken=mappings.values()),
             )
 
-    config["account_mappings"] = mappings
-    config["gocardless"]["mapped_requisition_id"] = requisition_id
+    config.account_mappings = mappings
+    config.gocardless.mapped_requisition_id = requisition_id
     save_config(config)
     click.echo("\nAccount mappings saved successfully!")
     click.echo("You can now run 'ynab-sync sync' to sync transactions.")
@@ -274,19 +251,7 @@ def _parse_mapping(value: str, taken: Collection[str]) -> str:
 @cli.command()
 def sync() -> None:
     """Sync transactions from your bank to YNAB."""
-    config = load_config()
-    if not config["ynab"].get("api_key") or not config["ynab"].get("budget_id"):
-        raise SyncError("YNAB API key or budget ID not found. Please run 'ynab-sync configure' first.")
-    if not config["gocardless"].get("secret_id") or not config["gocardless"].get("secret_key"):
-        raise SyncError("GoCardless credentials not found. Please run 'ynab-sync configure' first.")
-    if not config["gocardless"].get("requisition_id"):
-        raise SyncError("No bank connection found. Please run 'ynab-sync add-connection' first.")
-    if not config.get("account_mappings"):
-        raise SyncError("No account mappings found. Please run 'ynab-sync map-accounts' first.")
-
-    _check_mappings_are_current(config)
-
-    result = sync_transactions(config)
+    result = sync_transactions(load_config())
     click.echo(f"Added {result.added} transactions to YNAB ({result.duplicates} were already there).")
     if result.updated:
         click.echo(f"Updated {result.updated} transactions that the bank changed.")
@@ -294,7 +259,3 @@ def sync() -> None:
         click.echo(f"Deleted {result.deleted} transactions that the bank no longer lists.")
     if result.failures:
         raise SyncError("Some accounts were not synced:\n" + "\n".join(result.failures))
-
-
-if __name__ == "__main__":
-    cli()

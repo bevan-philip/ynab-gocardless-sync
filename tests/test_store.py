@@ -57,6 +57,21 @@ def test_failed_save_changes_nothing():
     assert contents() == [asdict(TXN)]
 
 
+def test_remembers_when_each_account_was_last_synced():
+    start = date(2026, 1, 1)
+    TransactionStore().record_sync(YNAB_A, start, date(2026, 2, 1))
+    TransactionStore().record_sync(YNAB_A, start, date(2026, 2, 2))
+
+    assert TransactionStore().last_sync(YNAB_A, start) == date(2026, 2, 2)
+    assert TransactionStore().last_sync(YNAB_B, start) is None
+
+
+def test_a_sync_with_another_start_date_does_not_count():
+    TransactionStore().record_sync(YNAB_A, date(2026, 1, 1), date(2026, 2, 1))
+
+    assert TransactionStore().last_sync(YNAB_A, date(2025, 12, 1)) is None
+
+
 def test_database_is_private(database):
     TransactionStore().save(YNAB_A, [TXN])
 

@@ -3,14 +3,14 @@ name = "ynab-chase-sync"
 version = "0.1.0"
 description = "Sync Chase bank transactions to YNAB using GoCardless"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
-    "pyyaml>=6.0.2",
     "click>=8.1.7",
     "httpx2>=2.18.2",
     "attrs>=22.2.0",
     "alembic>=1.20.1",
     "sqlalchemy>=2.1.10",
+    "tomlkit>=0.15.3",
 ]
 
 [project.scripts]
@@ -46,6 +46,9 @@ ignore = [
     "DTZ011",  # Dates are the user's own, so today is their local date
     "EM",      # Messages are clearer inside the exception
     "TRY003",  # As above
+    "TC001",   # Imports used only in annotations stay with the others
+    "TC002",   # As above
+    "TC003",   # As above
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -68,6 +71,7 @@ ignore = [
     "PLR2004",  # Expected values are literals
     "PT018",
     "S101",
+    "S106",     # Made-up credentials
 ]
 
 [tool.ty.src]

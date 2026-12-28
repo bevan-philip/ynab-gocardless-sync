@@ -212,7 +212,7 @@ def fewest_new(before, booked):
     old_left = [old for old in before if not any(same_id(old, new) for new in booked)]
     new_left = [new for new in booked if not any(same_id(old, new) for old in before)]
     shorter, longer = sorted([old_left, new_left], key=len)
-    paired = max(sum(map(same_content, shorter, order)) for order in permutations(longer, len(shorter)))
+    paired = max(sum(map(same_content, shorter, order, strict=True)) for order in permutations(longer, len(shorter)))
     return len(new_left) - paired
 
 

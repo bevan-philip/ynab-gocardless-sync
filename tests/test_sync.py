@@ -3,8 +3,18 @@ from datetime import date, timedelta
 import pytest
 
 from tests.conftest import BANK_A, BANK_B, YNAB_A, YNAB_B, booked, gocardless_error
+from ynab_sync.store import TransactionStore
 
 TODAY = date.today().isoformat()
+
+
+def record_sync(start, day):
+    TransactionStore().record_sync(YNAB_A, date.fromisoformat(start), date.fromisoformat(day))
+
+
+def last_sync(account, start="2026-01-01"):
+    day = TransactionStore().last_sync(account, date.fromisoformat(start))
+    return day and day.isoformat()
 
 
 def days_ago(days):
@@ -190,12 +200,12 @@ def test_an_empty_list_deletes_nothing(imported, run, gocardless, ynab):
     assert ynab.amounts() == {-5000: 1, -1000: 1}
 
 
-def test_retry_after_partial_failure_does_not_duplicate(run, write_config, read_config, gocardless, ynab):
+def test_retry_after_partial_failure_does_not_duplicate(run, write_config, gocardless, ynab):
     write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_B})
     gocardless.accounts = {BANK_A: [booked(TODAY, "-1.00")], BANK_B: [booked(TODAY, "-2.00")]}
     ynab.errors[YNAB_A] = 429
     assert run("sync").exit_code == 1
-    assert list(read_config()["account_last_sync"]) == [YNAB_B]
+    assert last_sync(YNAB_A) is None and last_sync(YNAB_B) == TODAY
 
     ynab.errors.clear()
     assert run("sync").exit_code == 0
@@ -205,7 +215,8 @@ def test_retry_after_partial_failure_does_not_duplicate(run, write_config, read_
 
 
 def test_transactions_the_bank_adds_late_are_imported(run, write_config, gocardless, ynab):
-    write_config(sync_start_date=days_ago(60), account_last_sync={YNAB_A: days_ago(1)})
+    write_config(sync_start_date=days_ago(60))
+    record_sync(days_ago(60), days_ago(1))
     gocardless.accounts[BANK_A] = [booked(days_ago(10), "-5.00"), booked(days_ago(30), "-9.00")]
 
     run("sync")
@@ -213,31 +224,31 @@ def test_transactions_the_bank_adds_late_are_imported(run, write_config, gocardl
     assert ynab.amounts() == {-5000: 1}
 
 
-def test_starts_again_from_the_start_date_until_the_bank_lists_something(
-    run, write_config, read_config, gocardless, ynab
-):
+def test_starts_again_from_the_start_date_until_the_bank_lists_something(run, write_config, gocardless, ynab):
     write_config(sync_start_date=days_ago(60))
     gocardless.accounts[BANK_A] = []
     assert run("sync").exit_code == 0
-    assert not read_config().get("account_last_sync")
+    assert last_sync(YNAB_A, days_ago(60)) is None
 
     gocardless.accounts[BANK_A] = [booked(days_ago(30), "-9.00")]
     run("sync")
     assert ynab.amounts() == {-9000: 1}
-    assert read_config()["account_last_sync"] == {YNAB_A: TODAY}
+    assert last_sync(YNAB_A, days_ago(60)) == TODAY
 
 
-def test_an_empty_list_later_on_still_counts_as_synced(run, write_config, read_config, gocardless):
-    write_config(sync_start_date=days_ago(60), account_last_sync={YNAB_A: days_ago(20)})
+def test_an_empty_list_later_on_still_counts_as_synced(run, write_config, gocardless):
+    write_config(sync_start_date=days_ago(60))
+    record_sync(days_ago(60), days_ago(20))
     gocardless.accounts[BANK_A] = []
 
     run("sync")
 
-    assert read_config()["account_last_sync"] == {YNAB_A: TODAY}
+    assert last_sync(YNAB_A, days_ago(60)) == TODAY
 
 
 def test_never_fetches_from_before_the_start_date(run, write_config, gocardless):
-    write_config(sync_start_date=days_ago(3), account_last_sync={YNAB_A: days_ago(1)})
+    write_config(sync_start_date=days_ago(3))
+    record_sync(days_ago(3), days_ago(1))
     gocardless.accounts[BANK_A] = []
 
     run("sync")
@@ -245,7 +256,7 @@ def test_never_fetches_from_before_the_start_date(run, write_config, gocardless)
     assert gocardless.requests[-1][2] == {"date_from": days_ago(3)}
 
 
-def test_expired_access_stops_the_sync_and_explains(run, write_config, read_config, gocardless):
+def test_expired_access_stops_the_sync_and_explains(run, write_config, gocardless):
     write_config(account_mappings={BANK_A: YNAB_A, BANK_B: YNAB_B})
     gocardless.errors["accounts/"] = gocardless_error(
         401, "Couldn't update account transactions", "Access has expired", type="AccessExpiredError"
@@ -256,7 +267,7 @@ def test_expired_access_stops_the_sync_and_explains(run, write_config, read_conf
     assert result.exit_code == 1
     assert "Access has expired" in result.output and "add-connection" in result.output
     assert len([path for _, path, _ in gocardless.requests if path.startswith("accounts/")]) == 1
-    assert not read_config().get("account_last_sync")
+    assert last_sync(YNAB_A) is None
 
 
 def test_closed_account_does_not_stop_the_others(run, write_config, gocardless, ynab):
