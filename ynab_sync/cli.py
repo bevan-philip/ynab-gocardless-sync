@@ -15,6 +15,8 @@ from .gocardless_api.types import Unset
 from .logging_config import configure_logging
 from .sync import UNMAPPED, sync_transactions
 
+NEVER_COMPLETED = "was never completed"
+
 
 @click.group()
 @click.option("--verbose", "-v", count=True, help="Increase verbosity (can be used multiple times)")
@@ -155,7 +157,7 @@ def _has_live_connection(client: GoCardlessClient, config: dict[str, Any]) -> bo
     except ApiError as e:
         if e.status != HTTPStatus.NOT_FOUND:
             raise  # A passing failure says nothing about the connection
-        problem = "has expired or was never completed"
+        problem = "no longer exists"
     if problem:
         click.echo(f"Your existing bank connection {problem}. Creating a new one.")
     return not problem
@@ -163,7 +165,17 @@ def _has_live_connection(client: GoCardlessClient, config: dict[str, Any]) -> bo
 
 def _link_problem(status: StatusEnum | Unset) -> str | None:
     """Why a bank connection cannot be used, or None if it can."""
-    return None if status == StatusEnum.LN else "has expired or was never completed"
+    match status:
+        case StatusEnum.LN:
+            return None
+        case StatusEnum.EX:
+            return "has expired"
+        case StatusEnum.RJ:
+            return "was rejected"
+        case StatusEnum.SU:
+            return "was suspended"
+        case _:  # The steps of linking a bank
+            return NEVER_COMPLETED
 
 
 def _check_mappings_are_current(config: dict[str, Any]) -> None:
@@ -182,10 +194,17 @@ def map_accounts() -> None:
     mappings = {}  # Only the accounts of the current connection
     with _gocardless_client(config) as client:
         requisition = client.get_requisition(requisition_id)
+        problem = _link_problem(requisition.status)
+        if problem == NEVER_COMPLETED:
+            raise SyncError(
+                f"Your bank connection {problem}. Please complete authentication by visiting "
+                f"{requisition.link}, or run 'ynab-sync add-connection' to start again."
+            )
+        if problem:
+            raise SyncError(f"Your bank connection {problem}. Please run 'ynab-sync add-connection' to renew it.")
         if not requisition.accounts:
             raise SyncError(
-                "No bank accounts found. Please complete authentication by visiting "
-                f"{requisition.link}, or run 'ynab-sync add-connection' to start again."
+                "Your bank connection has no accounts. Please run 'ynab-sync add-connection' to start again."
             )
 
         click.echo("\n=== Account Mapping Configuration ===")

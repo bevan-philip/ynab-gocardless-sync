@@ -131,6 +131,39 @@ def test_add_connection_replaces_an_expired_connection(run, write_config, read_c
     assert read_config()["account_mappings"] == {BANK_A: YNAB_A}
 
 
+@pytest.mark.parametrize(
+    ("status", "problem"),
+    [("EX", "has expired"), ("RJ", "was rejected"), ("SU", "was suspended"), ("GC", "was never completed")],
+)
+def test_a_connection_that_cannot_be_used_is_explained(run, write_config, gocardless, status, problem):
+    write_config()
+    gocardless.link(REQUISITION, [BANK_A], status=status)  # Even if it still lists accounts
+
+    result = run("map-accounts")
+
+    assert result.exit_code == 1
+    assert f"Your bank connection {problem}" in result.output and "add-connection" in result.output
+    assert ("https://bank.example/" in result.output) == (status == "GC")
+    assert not [path for _, path, _ in gocardless.requests if path.startswith("accounts/")]
+    assert f"{problem}. Creating a new one" in run("add-connection", input="gb\n1\n").output
+
+
+def test_a_connection_that_no_longer_exists_is_replaced(run, write_config, read_config):
+    write_config()
+
+    assert "no longer exists. Creating a new one" in run("add-connection", input="gb\n1\n").output
+    assert read_config()["gocardless"]["requisition_id"] == NEW_REQUISITION
+
+
+def test_map_accounts_needs_a_connection_with_accounts(run, write_config, gocardless):
+    write_config()
+    gocardless.link(REQUISITION, [])
+
+    result = run("map-accounts")
+
+    assert result.exit_code == 1 and "has no accounts" in result.output
+
+
 def test_add_connection_does_not_discard_a_connection_it_cannot_check(run, write_config, read_config, gocardless):
     write_config()
     gocardless.errors[f"requisitions/{REQUISITION}"] = gocardless_error(
