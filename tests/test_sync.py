@@ -91,9 +91,57 @@ def test_deletes_what_the_bank_withdrew(imported, run, gocardless, ynab):
     assert ynab.amounts() == {-5000: 1, -1000: 1}
 
 
-def test_a_changed_amount_replaces_the_transaction(imported, run, gocardless, ynab):
+def test_updates_what_the_bank_changed_and_keeps_the_rest(imported, run, gocardless, ynab):
+    ynab.rows[0] |= {"memo": "Lunch", "approved": True, "date": days_ago(4)}
+    before = dict(ynab.rows[0])
     gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
 
+    result = run("sync")
+
+    assert "Updated 1 transactions" in result.output and "Added 0" in result.output
+    assert ynab.rows[0] == {**before, "amount": -6000}  # Not the date, which the user chose
+
+    gocardless.accounts[BANK_A] = [booked(days_ago(2), "-6.00", transactionId="1"), imported[1]]
+    run("sync")
+    assert ynab.rows[0] == {**before, "amount": -6000, "date": days_ago(2)}
+    assert "Updated" not in run("sync").output
+    assert ynab.amounts() == {-6000: 1, -1000: 1}
+
+    gocardless.accounts[BANK_A] = imported[1:]
+    run("sync")
+    assert ynab.amounts() == {-1000: 1}
+
+
+def test_changes_to_reconciled_transactions_are_only_reported(imported, run, gocardless, ynab):
+    ynab.rows[0]["cleared"] = "reconciled"
+    gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
+
+    assert "(-5.00) to" in run("sync").output
+    assert "Please check it" not in run("sync").output
+
+    assert ynab.amounts() == {-5000: 1, -1000: 1}
+
+
+def test_changes_do_not_bring_back_what_the_user_deleted(imported, run, gocardless, ynab):
+    ynab.delete("t0")
+    gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
+
+    run("sync")
+
+    assert ynab.amounts() == {-1000: 1}
+
+
+@pytest.mark.parametrize("failure", [None, YNAB_A, "DELETE"])
+def test_changed_splits_are_replaced(imported, run, gocardless, ynab, failure):
+    part = {"transaction_id": "t0", "amount": -2500, "deleted": False}
+    ynab.rows[0]["subtransactions"] = [{**part, "id": "s0"}, {**part, "id": "s1"}]
+    gocardless.accounts[BANK_A] = [booked(days_ago(3), "-6.00", transactionId="1"), imported[1]]
+    if failure:
+        ynab.errors[failure] = 429
+        assert run("sync").exit_code == 1
+        ynab.errors.clear()
+
+    assert "Please split it again" in run("sync").output
     run("sync")
 
     assert ynab.amounts() == {-6000: 1, -1000: 1}

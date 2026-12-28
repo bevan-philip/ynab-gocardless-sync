@@ -12,10 +12,10 @@ import click
 from .config import save_config
 from .errors import ApiError, SyncError
 from .gocardless import GoCardlessClient
-from .ledger import ImportedTransaction, reconcile
+from .ledger import ImportedTransaction, number, reconcile
 from .store import TransactionStore
-from .transactions import read_bank_transactions
-from .ynab import ImportResult, YNABClient
+from .transactions import BankTransaction, read_bank_transactions
+from .ynab import ExistingTransaction, ImportResult, TransactionUpdate, YNABClient
 from .ynab_api.models import NewTransaction, TransactionClearedStatus
 
 UNMAPPED = "unmapped"
@@ -33,6 +33,7 @@ USER_MOVED = timedelta(days=365)
 class SyncResult:
     added: int = 0
     duplicates: int = 0
+    updated: int = 0
     deleted: int = 0
     failures: list[str] = field(default_factory=list)
 
@@ -77,6 +78,7 @@ def sync_transactions(config: dict[str, Any]) -> SyncResult:
                 continue
             result.added += imported.added
             result.duplicates += imported.duplicates
+            result.updated += imported.updated
             result.deleted += imported.deleted
             config["account_last_sync"][ynab_account_id] = date.today().isoformat()
             save_config(config)
@@ -125,17 +127,64 @@ def _sync_account(  # noqa: PLR0913, PLR0917 -- only split off to be one step in
 
     imported = store.load(ynab_account_id)
     changes = reconcile(imported, booked, bank_account_id, since)
+    existing = {}
+    if changes.withdrawn or changes.changed:
+        existing = ynab.get_transactions(plan_id, ynab_account_id, since - USER_MOVED)
+    updates, splits = _plan_updates(changes.changed, existing, bank_account_id)
+    new = changes.new + number([txn for _, txn in splits], imported + changes.new, bank_account_id)
+
     # Nothing is saved until YNAB has it all. After a failure, the next sync
-    # works out the same changes, and each of them is safe to repeat.
-    deleted = _delete(ynab, plan_id, ynab_account_id, changes.withdrawn, since)
-    created = _create(ynab, plan_id, account_id, changes.new)
-    store.save(ynab_account_id, imported + changes.new)
+    # works out the same changes, and each of them is safe to repeat. Splits go
+    # last: once one is gone from YNAB, it looks as if the user had deleted it.
+    created = _create(ynab, plan_id, account_id, new)
+    if updates:
+        ynab.update_transactions(plan_id, updates)
+    deleted = _delete(ynab, plan_id, existing, changes.withdrawn)
+    _delete(ynab, plan_id, existing, [known for known, _ in splits])
+    store.save(ynab_account_id, imported + new)
 
     return SyncResult(
         added=created.added,
-        duplicates=len(booked) - len(changes.new) + created.duplicates,
+        duplicates=len(booked) - len(new) + created.duplicates,
+        updated=len(updates),
         deleted=deleted,
     )
+
+
+def _plan_updates(
+    changed: list[tuple[ImportedTransaction, BankTransaction]],
+    existing: dict[str, ExistingTransaction],
+    bank_account_id: str,
+) -> tuple[list[TransactionUpdate], list[tuple[ImportedTransaction, BankTransaction]]]:
+    """Sort changed transactions into those YNAB can update, and splits, which have to be replaced."""
+    updates = []
+    splits = []
+    for known, txn in changed:
+        found = existing.get(known.import_id)
+        change = f"The bank changed {_describe(known)} to {txn.date} ({txn.amount / 1000:.2f})."
+        if found and found.locked:
+            click.echo(
+                f"{change} It was kept as it is in YNAB because it is reconciled or a transfer. Please check it."
+            )
+        elif found and found.split:
+            click.echo(f"{change} It was replaced in YNAB, which cannot change splits. Please split it again.")
+            splits.append((known, txn))
+            continue
+        elif found:  # Otherwise the user has deleted it
+            updates.append(
+                TransactionUpdate(
+                    transaction=found,
+                    # Only what the bank changed, as the user may have changed the other
+                    date=txn.date if txn.date != known.date else None,
+                    amount=txn.amount if txn.amount != known.amount else None,
+                )
+            )
+        known.update(txn, bank_account_id)
+    return updates, splits
+
+
+def _describe(txn: ImportedTransaction) -> str:
+    return f"{txn.payee!r} of {txn.date} ({txn.amount / 1000:.2f})"
 
 
 def _create(ynab: YNABClient, plan_id: str, account_id: UUID, transactions: list[ImportedTransaction]) -> ImportResult:
@@ -158,18 +207,18 @@ def _create(ynab: YNABClient, plan_id: str, account_id: UUID, transactions: list
 
 
 def _delete(
-    ynab: YNABClient, plan_id: str, ynab_account_id: str, transactions: list[ImportedTransaction], since: date
+    ynab: YNABClient,
+    plan_id: str,
+    existing: dict[str, ExistingTransaction],
+    transactions: list[ImportedTransaction],
 ) -> int:
     """Delete transactions from YNAB, except where that would upset something else there. Returns how many."""
-    if not transactions:
-        return 0
-    existing = ynab.get_transactions(plan_id, ynab_account_id, since - USER_MOVED)
     deleted = 0
     for txn in transactions:
         found = existing.get(txn.import_id)
         if found and found.locked:
             click.echo(
-                f"The bank no longer lists {txn.payee!r} of {txn.date} ({txn.amount / 1000:.2f}). It was kept in YNAB "
+                f"The bank no longer lists {_describe(txn)}. It was kept in YNAB "
                 "because it is reconciled or a transfer. Please check it."
             )
             continue

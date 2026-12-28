@@ -25,11 +25,21 @@ class ImportedTransaction:
     bank_account_id: str  # The account that last listed it
     removed: bool = False  # Kept, so that its import_id is not used again
 
+    def update(self, txn: BankTransaction, bank_account_id: str) -> None:
+        """Take over how the bank describes it now."""
+        self.date = txn.date
+        self.amount = txn.amount
+        self.payee = txn.payee
+        self.bank_id = txn.bank_id
+        self.bank_account_id = bank_account_id
+
 
 @dataclass
 class Changes:
     new: list[ImportedTransaction] = field(default_factory=list)
     withdrawn: list[ImportedTransaction] = field(default_factory=list)
+    # To another date or amount, with what the bank says now
+    changed: list[tuple[ImportedTransaction, BankTransaction]] = field(default_factory=list)
 
 
 def reconcile(
@@ -41,19 +51,20 @@ def reconcile(
     """Compare what was imported with what the bank lists from a date onwards.
 
     The bank's id decides which transactions are the same. Where it is missing
-    or repeated, the date, amount and payee do. A transaction whose date or
-    amount changed counts as withdrawn, and the changed one as new.
+    or repeated, the date, amount and payee do.
 
-    Updates the imported transactions to how the bank describes them now. The
-    new ones are returned, not added.
+    Updates the imported transactions to how the bank describes them now, except
+    the changed ones, which depend on what YNAB allows. The new ones are
+    returned, not added.
     """
     live = [txn for txn in imported if not txn.removed]
     unusable = {None} | _repeated_ids(live) | _repeated_ids(booked)
 
     known_by_id = {txn.bank_id: txn for txn in live if txn.bank_id not in unusable}
     same_id = {txn: known_by_id[txn.bank_id] for txn in booked if txn.bank_id in known_by_id}
-    changed = {known for txn, known in same_id.items() if (txn.date, txn.amount) != (known.date, known.amount)}
-    matches = {txn: known for txn, known in same_id.items() if known not in changed}
+    matches = {txn: known for txn, known in same_id.items() if (txn.date, txn.amount) == (known.date, known.amount)}
+    # Not if it is older than what was asked for: the bank may be using an old id again
+    changed = {txn: known for txn, known in same_id.items() if txn not in matches and known.date >= since}
 
     # Of the others, two that both have an id are different transactions
     listed = set(same_id.values())
@@ -65,20 +76,21 @@ def reconcile(
         [txn for txn in unknown if txn.bank_id in unusable and txn not in matches],
     )
     for txn, known in matches.items():
-        _update(known, txn, bank_account_id)
+        known.update(txn, bank_account_id)
 
     # The bank has dropped the rest, unless it was not asked for them: another
     # account may be connected now, and the first day may be incomplete.
-    matched = set(matches.values())
+    accounted_for = {*matches.values(), *changed.values()}
     withdrawn = [
         known
         for known in live
-        if known not in matched
-        and known.bank_account_id == bank_account_id
-        and (known.date > since or (known.date == since and known in changed))
+        if known not in accounted_for and known.bank_account_id == bank_account_id and known.date > since
     ]
-    new = [txn for txn in booked if txn not in matches]
-    return Changes(new=_number(new, imported, bank_account_id), withdrawn=withdrawn)
+    return Changes(
+        new=number([txn for txn in booked if txn not in matches and txn not in changed], imported, bank_account_id),
+        withdrawn=withdrawn,
+        changed=[(known, txn) for txn, known in changed.items()],
+    )
 
 
 def _repeated_ids(transactions: Sequence[ImportedTransaction | BankTransaction]) -> set[str | None]:
@@ -99,13 +111,7 @@ def _match_content(
     return matches
 
 
-def _update(known: ImportedTransaction, txn: BankTransaction, bank_account_id: str) -> None:
-    known.payee = txn.payee
-    known.bank_id = txn.bank_id
-    known.bank_account_id = bank_account_id
-
-
-def _number(
+def number(
     booked: list[BankTransaction], imported: list[ImportedTransaction], bank_account_id: str
 ) -> list[ImportedTransaction]:
     """Give each new transaction the next import_id that was never used."""
