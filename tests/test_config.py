@@ -3,7 +3,7 @@ from datetime import date, timedelta
 import pytest
 import yaml
 
-from ynab_sync.config import Config, YNABConfig, load_config, save_config
+from ynab_sync.config import Config, GoCardlessConfig, YNABConfig, load_config, save_config
 from ynab_sync.errors import SyncError
 
 CONFIG = Config(sync_start_date=date(2026, 1, 1), ynab=YNABConfig(api_key="secret"))
@@ -74,6 +74,40 @@ def test_invalid_dates_are_reported(config_file, content):
 
     with pytest.raises(SyncError, match="not like 2023-01-01"):
         load_config()
+
+
+@pytest.mark.parametrize(
+    ("content", "problem"),
+    [
+        ("secret", "for settings"),
+        ("ynab: secret", "for ynab"),
+        ("account_mappings: [secret]", "for account_mappings"),
+        ("ynab: {api_key: 0123}", "api_key in ynab that is not text"),
+        ("account_mappings: {account: [secret]}", "account in account_mappings that is not text"),
+    ],
+)
+def test_settings_of_the_wrong_kind_are_reported_without_quoting_them(config_file, content, problem):
+    config_file.parent.mkdir()
+    config_file.write_text(content)
+
+    with pytest.raises(SyncError, match=problem) as error:
+        load_config()
+
+    assert "secret" not in error.value.message and "83" not in error.value.message
+
+
+def test_everything_that_is_saved_is_loaded_again(config_file):
+    config = Config(
+        sync_start_date=date(2026, 1, 1),
+        ynab=YNABConfig(api_key="key", budget_id="plan"),
+        gocardless=GoCardlessConfig("id", "key", "bank", "new", "old"),
+        account_mappings={"bank account": "ynab account"},
+        account_last_sync={"ynab account": date(2026, 2, 1)},
+    )
+
+    save_config(config)
+
+    assert load_config() == config
 
 
 def test_last_sync_from_older_versions_becomes_the_start_date(config_file):

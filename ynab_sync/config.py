@@ -87,24 +87,45 @@ def load_config() -> Config:
         # Not the parser's message: it quotes the file, which holds credentials
         raise SyncError(f"{CONFIG_FILE} is not valid YAML. Fix it, or delete it to start again.") from e
 
-    content = content or {}
-    ynab = content.get("ynab") or {}
-    gocardless = content.get("gocardless") or {}
+    content = _section(content, "settings")
+    ynab = _texts(content.get("ynab"), "ynab")
+    gocardless = _texts(content.get("gocardless"), "gocardless")
     # last_sync was a single date for all accounts. Where it had got to is where
     # syncing now starts.
     start = content.get("sync_start_date") or content.get("last_sync")
-    last_syncs = content.get("account_last_sync") or {}
+    last_syncs = _section(content.get("account_last_sync"), "account_last_sync")
     return Config(
         ynab=YNABConfig(**{key: ynab.get(key) for key in _names(YNABConfig)}),
         gocardless=GoCardlessConfig(**{key: gocardless.get(key) for key in _names(GoCardlessConfig)}),
         sync_start_date=_date(start) if start else date.today() - timedelta(days=7),
-        account_mappings=content.get("account_mappings") or {},
+        account_mappings=_texts(content.get("account_mappings"), "account_mappings"),
         account_last_sync={account: _date(day) for account, day in last_syncs.items() if day},
     )
 
 
 def _names(section: type[YNABConfig | GoCardlessConfig]) -> list[str]:
     return [setting.name for setting in fields(section)]
+
+
+def _section(value: object, name: str) -> dict[str, object]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise SyncError(f"{CONFIG_FILE} has something other than a list of names and values for {name}")
+    return {str(key): item for key, item in value.items()}
+
+
+def _texts(value: object, name: str) -> dict[str, str]:
+    """Read a section that holds only text, leaving out what is empty."""
+    texts = {}
+    for key, item in _section(value, name).items():
+        if item is None:
+            continue
+        if not isinstance(item, str):
+            # Not converted: YAML has already changed some, such as 0123 to 83. Nor shown, as it may be a credential.
+            raise SyncError(f"{CONFIG_FILE} has a value for {key} in {name} that is not text. Put it in quotes.")
+        texts[key] = item
+    return texts
 
 
 def _date(value: object) -> date:
